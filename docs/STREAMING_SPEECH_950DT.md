@@ -1,6 +1,6 @@
 # Ascend 950DT 单路流式语音
 
-[代码](../python/ascend950dt/streaming_speech/)针对一个模型实例、一个活动语音会话。它复用本仓库的 `python/t2w_loader.py` 和 MiniCPM-o 5.5 的因果声码器。原有批量基准和 CCE 内核保持不变。
+这套[流式语音实现](../python/ascend950dt/streaming_speech/)让同一个模型在多次对话之间复用 Flow 和因果 HiFT。每次开始新一轮语音时，只重置与本轮有关的缓存。一个模型实例同时处理一路语音。
 
 ## 复测
 

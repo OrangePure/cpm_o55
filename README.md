@@ -1,11 +1,11 @@
 # MiniCPM-o 5.5 Full-Duplex Streaming Optimization on Ascend 950PR & 950DT
 
-[950DT 单路实时语音接入与复测](docs/STREAMING_SPEECH_950DT.md)涵盖流式 Flow、因果 HiFT、跨会话复用和[单卡部署](docs/SINGLE_CARD_950DT.md)。
-
 [![Platform](https://img.shields.io/badge/NPU-Ascend%20950PR%20%2F%20950DT-red)]()
 [![ISA](https://img.shields.io/badge/ISA-DaVinci%20v5%20(dav--3510)-blue)]()
 [![CANN](https://img.shields.io/badge/CANN-9.2.2-green)]()
 [![Precision](https://img.shields.io/badge/Cube-Native%20HiF8%20%2F%20FP8-orange)]()
+
+950DT 使用指南 · [单卡部署](docs/SINGLE_CARD_950DT.md) · [流式语音](docs/STREAMING_SPEECH_950DT.md) · [32K 上下文测试](docs/BENCHMARK_32K_950DT.md)
 
 本仓库完整开源了 **MiniCPM-o 5.5**（VPM + APM + 40L 35B-A3B Hybrid GDN/FA MoE Thinker + 20L Llama Talker + Token2Wav Causal Flow/HiFT + DSpark 5L）在 **华为昇腾 950PR (`Ascend950PR_9579`)** 与 **昇腾 950DT (`Ascend950DT_9582`, 单卡 & 双卡 DP=2)** 平台上的**全双工实时流式推理（严格串行 `RTF < 1.0`）极限性能优化实现**。
 

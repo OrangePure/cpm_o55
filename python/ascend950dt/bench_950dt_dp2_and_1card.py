@@ -15,7 +15,7 @@ from safetensors.torch import load_file
 from t2w_loader import load_flow_model, load_hift_model
 
 MODEL_DIR   = "/workspace/wyh/models/MiniCPM-o-5_5"
-VOCODER_DIR = Path(MODEL_DIR) / "assets" / "token2wav_causal_vocoder"
+KERNEL_DIR = Path("/workspace/minicpmo55_950dt/cce")
 
 def get_npu_temp(dev_id=0):
     try:
@@ -43,28 +43,28 @@ class CubeHiF8Linear(nn.Module):
         return out.view(*sh, self.out_features)
 
 class OmniEngine950DT:
-    def __init__(self, dev_id=0, b_max=144):
+    def __init__(self, dev_id=0, b_max=144, *, model_dir=MODEL_DIR, kernel_dir=KERNEL_DIR, max_seq=256):
         self.dev_id = dev_id
         self.B_MAX = b_max
-        self.MAX_SEQ = 256
+        self.MAX_SEQ = max_seq
         torch.npu.set_device(dev_id)
         self.device = torch.device(f"npu:{dev_id}")
         dev = self.device
 
-        pkg = types.ModuleType("minicpmo_local"); pkg.__path__ = [MODEL_DIR]; sys.modules["minicpmo_local"] = pkg
+        pkg = types.ModuleType("minicpmo_local"); pkg.__path__ = [str(model_dir)]; sys.modules["minicpmo_local"] = pkg
         from minicpmo_local.configuration_minicpmo import MiniCPMOConfig
         from minicpmo_local.modeling_minicpmo import MiniCPMO
 
         t0 = time.perf_counter()
-        cfg = MiniCPMOConfig.from_pretrained(MODEL_DIR)
+        cfg = MiniCPMOConfig.from_pretrained(str(model_dir))
         cfg.init_vision = True; cfg.init_audio = True; cfg.init_tts = True
         cfg._attn_implementation = "sdpa"
         with torch.device("meta"):
             model = MiniCPMO(cfg)
-        index = json.load(open(os.path.join(MODEL_DIR, "model.safetensors.index.json")))["weight_map"]
+        index = json.loads((Path(model_dir) / "model.safetensors.index.json").read_text())["weight_map"]
         sd = {}
         for sh in sorted(set(index.values())):
-            for k, v in load_file(os.path.join(MODEL_DIR, sh), device="cpu").items():
+            for k, v in load_file(os.path.join(model_dir, sh), device="cpu").items():
                 sd[k] = v.to(device=dev, dtype=torch.bfloat16 if v.is_floating_point() else v.dtype)
         model.load_state_dict(sd, strict=False, assign=True)
         for name, buf in list(model.named_buffers()):
@@ -111,11 +111,12 @@ class OmniEngine950DT:
                 m = getattr(parent, attr)
                 setattr(parent, attr, CubeHiF8Linear(m.weight, m.bias))
 
-        self._init_omok(dev, b_max, Path("/workspace/minicpmo55_950dt/cce"))
+        self._init_omok(dev, max(b_max, 64), Path(kernel_dir))
 
         # Stage 4: sglang-omni Streaming Prompt-Cached Flow + HiFT
-        self.flow = load_flow_model(VOCODER_DIR, device=dev, dtype=torch.bfloat16)
-        self.hift = load_hift_model(VOCODER_DIR, device=dev)
+        vocoder = Path(model_dir) / "assets" / "token2wav_causal_vocoder"
+        self.flow = load_flow_model(vocoder, device=dev, dtype=torch.bfloat16)
+        self.hift = load_hift_model(vocoder, device=dev)
         for m in self.flow.decoder.estimator.modules():
             if hasattr(m, "enable_fused_qkv"): m.enable_fused_qkv()
         with torch.inference_mode():
@@ -453,21 +454,21 @@ class OmniEngine950DT:
             torch.zeros(B, 3, dtype=torch.long, device=dev),
         )
 
-    def run_full_cycle(self, inp, caches_b, n_steps):
+    def run_full_cycle(self, inp, caches_b, n_steps, *, thinker_start=0, talker_start=0, return_hidden=False):
         pix, tgt, mel_in, pf_emb, talk_pf_emb, talk_init_e, spk, pad3 = inp
         B = mel_in.shape[0]
         _ = self.run_perception(pix, tgt, mel_in)
-        h = self.run_thinker_prefill(pf_emb, start_pos=0)
+        h = self.run_thinker_prefill(pf_emb, start_pos=thinker_start)
         tok = self.llm.lm_head(h[:, -1, :]).argmax(dim=-1)
         for step in range(10):
-            hn = self.run_thinker_omok_step(self.llm.model.embed_tokens(tok), cur_pos=88 + step)
+            hn = self.run_thinker_omok_step(self.llm.model.embed_tokens(tok), cur_pos=thinker_start + 88 + step)
             tok = self.llm.lm_head(hn).argmax(dim=-1)
-        _ = self.run_talker_prefill(talk_pf_emb)
-        t25 = self.run_talker_omok_25(talk_init_e, start_pos=10, num_steps=25)
+        _ = self.run_talker_prefill(talk_pf_emb, start=talker_start)
+        t25 = self.run_talker_omok_25(talk_init_e, start_pos=talker_start + 10, num_steps=25)
         c28 = torch.cat([t25.long().clamp(0, 6560), pad3], dim=1)
         mel_b = self.run_flow_l2_safe([c28[i:i+1] for i in range(B)], spk, caches_b, n_steps)
         wav, _ = self.hift(mel_b)
-        return wav
+        return (wav, hn) if return_hidden else wav
 
 def run_1card():
     eng = OmniEngine950DT(dev_id=0, b_max=144)
