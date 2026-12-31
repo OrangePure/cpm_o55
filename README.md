@@ -1,5 +1,7 @@
 # MiniCPM-o 5.5 Full-Duplex Streaming Optimization on Ascend 950PR & 950DT
 
+[950DT 单路实时语音接入与复测](docs/STREAMING_SPEECH_950DT.md)涵盖流式 Flow、因果 HiFT、跨会话复用和[单卡部署](docs/SINGLE_CARD_950DT.md)。
+
 [![Platform](https://img.shields.io/badge/NPU-Ascend%20950PR%20%2F%20950DT-red)]()
 [![ISA](https://img.shields.io/badge/ISA-DaVinci%20v5%20(dav--3510)-blue)]()
 [![CANN](https://img.shields.io/badge/CANN-9.2.2-green)]()
