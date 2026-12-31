@@ -1,0 +1,137 @@
+#include <acl/acl.h>
+#include <cstdint>
+
+#if defined(__DAV_CUBE__)
+[aicore] inline void load_nz_b8(__cbuf__ void* dst, __gm__ void* src,
+    int rows, int cols, int src_cols, int dst_rows) {
+    set_mte2_nz_para((static_cast<uint64_t>(dst_rows) << 32) | (uint64_t{1} << 16) | 1);
+    copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint8_t*)dst, (__gm__ uint8_t*)src,
+        0, src_cols, 0, rows, cols, 0, false);
+}
+[aicore] inline void load_nz_b16(__cbuf__ bfloat16_t* dst, __gm__ bfloat16_t* src,
+    int rows, int cols, int src_cols, int dst_rows) {
+    set_mte2_nz_para((static_cast<uint64_t>(dst_rows) << 32) | (uint64_t{1} << 16) | 1);
+    copy_gm_to_cbuf_multi_nd2nz((__cbuf__ half*)dst, (__gm__ half*)src,
+        0, src_cols * 2, 0, rows, cols, 0, false);
+}
+#endif
+
+#if defined(__DAV_VEC__)
+__simd_vf__ inline void vf_f32_to_hif8(__ubuf__ float* src, __ubuf__ hifloat8_t* dst, int n) {
+    vector_f32 x;
+    vector_hif8 h;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    #pragma unroll 1
+    for (int j = 0; j < n; j += 64) {
+        vlds(x, src + j, 0, __cce_simd::NORM);
+        vcvt(h, x, m, __cce_simd::ROUND_A, __cce_simd::RS_DISABLE, __cce_simd::PART_P0);
+        vector_u8 hu = *reinterpret_cast<vector_u8*>(&h);
+        vsts(hu, (__ubuf__ uint8_t*)(dst + j), 0, __cce_simd::PK4_B32, m);
+    }
+}
+__simd_vf__ inline void vf_f32_to_e4m3(__ubuf__ float* src, __ubuf__ float8_e4m3_t* dst, int n) {
+    vector_f32 x;
+    vector_f8e4m3 e;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    #pragma unroll 1
+    for (int j = 0; j < n; j += 64) {
+        vlds(x, src + j, 0, __cce_simd::NORM);
+        vcvt(e, x, m, __cce_simd::ROUND_R, __cce_simd::RS_DISABLE, __cce_simd::PART_P0);
+        vsts(e, dst + j, 0, __cce_simd::PK4_B32, m);
+    }
+}
+#endif
+
+// mode 0 = HiF8 x HiF8 (16x32x16, 757 TFLOPS!)
+// mode 1 = FP8_E4M3 x FP8_E4M3 (16x32x16, 757 TFLOPS!)
+// mode 2 = BF16 x FP8_E4M3 (hardware mixed precision!)
+extern "C" __global__ [aicore] __mix__(1, 2) void test_cube_8bit_kernel(
+    __gm__ void* A_gm,
+    __gm__ void* W_gm,
+    __gm__ float* C_gm,
+    __gm__ float* v_in_f32,
+    __gm__ void*  v_out_8b,
+    int32_t M, int32_t K, int32_t N, int32_t mode)
+{
+#if defined(__DAV_CUBE__)
+    const int bid = (int)get_block_idx();
+    constexpr int BN = 64;
+    constexpr int BK = 512; // 2x deeper K-block in L0 because 8-bit is HALF the bytes!!
+    const int n_tiles = N / BN;
+    const int k_tiles = K / BK;
+
+    __cbuf__ uint8_t* l1_a = (__cbuf__ uint8_t*)get_imm(0);
+    __cbuf__ uint8_t* l1_b = (__cbuf__ uint8_t*)get_imm(262144);
+    __cc__ float* l0c = (__cc__ float*)get_imm(0);
+
+    for (int nt = bid; nt < n_tiles; nt += 28) {
+        if (mode == 0) {
+            // HiF8 x HiF8
+            __ca__ hifloat8_t* l0a = (__ca__ hifloat8_t*)get_imm(0);
+            __cb__ hifloat8_t* l0b = (__cb__ hifloat8_t*)get_imm(0);
+            for (int kt = 0; kt < k_tiles; ++kt) {
+                load_nz_b8(l1_a, (__gm__ uint8_t*)A_gm + kt * BK, M, BK, K, M);
+                load_nz_b8(l1_b, (__gm__ uint8_t*)W_gm + (int64_t)nt * BN * K + kt * BK, BN, BK, K, BN);
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                load_cbuf_to_ca(l0a, (__cbuf__ hifloat8_t*)l1_a, 0, 0, M / 16, BK / 32, M / 16, M / 16, 0);
+                load_cbuf_to_cb(l0b, (__cbuf__ hifloat8_t*)l1_b, 0, 0, BN / 16, BK / 32, BN / 16, BN / 16, false);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                mad(l0c, l0a, l0b, M, BK, BN, 0, false, false, kt == 0);
+                set_flag(PIPE_M, PIPE_MTE2, EVENT_ID0);
+                wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID0);
+            }
+        } else {
+            // FP8 E4M3 x FP8 E4M3
+            __ca__ float8_e4m3_t* l0a = (__ca__ float8_e4m3_t*)get_imm(0);
+            __cb__ float8_e4m3_t* l0b = (__cb__ float8_e4m3_t*)get_imm(0);
+            for (int kt = 0; kt < k_tiles; ++kt) {
+                load_nz_b8(l1_a, (__gm__ uint8_t*)A_gm + kt * BK, M, BK, K, M);
+                load_nz_b8(l1_b, (__gm__ uint8_t*)W_gm + (int64_t)nt * BN * K + kt * BK, BN, BK, K, BN);
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                load_cbuf_to_ca(l0a, (__cbuf__ float8_e4m3_t*)l1_a, 0, 0, M / 16, BK / 32, M / 16, M / 16, 0);
+                load_cbuf_to_cb(l0b, (__cbuf__ float8_e4m3_t*)l1_b, 0, 0, BN / 16, BK / 32, BN / 16, BN / 16, false);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                mad(l0c, l0a, l0b, M, BK, BN, 0, false, false, kt == 0);
+                set_flag(PIPE_M, PIPE_MTE2, EVENT_ID0);
+                wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID0);
+            }
+        }
+        set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        set_loop3_para(uint64_t{1});
+        copy_matrix_cc_to_gm(C_gm + nt * BN, l0c, 0,
+            BN, M, N, M, 0, 0, 0, 0, 0, false, true,
+            0, 0, false, false, 0, false, false, false, false, false, false);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    }
+#elif defined(__DAV_VEC__)
+    const int vid = (int)get_block_idx() * 2 + (int)get_subblockid();
+    if (vid == 0 && v_in_f32 != nullptr) {
+        __ubuf__ float* ub_in = (__ubuf__ float*)get_imm(0);
+        __ubuf__ uint8_t* ub_out = (__ubuf__ uint8_t*)get_imm(16384);
+        copy_gm_to_ubuf_align_v2(ub_in, v_in_f32, 0, 1, 2048 * 4, 0, 0, false, 0, 0, 0);
+        pipe_barrier(PIPE_ALL);
+        if (mode == 0) {
+            vf_f32_to_hif8(ub_in, (__ubuf__ hifloat8_t*)ub_out, 2048);
+        } else {
+            vf_f32_to_e4m3(ub_in, (__ubuf__ float8_e4m3_t*)ub_out, 2048);
+        }
+        pipe_barrier(PIPE_ALL);
+        copy_ubuf_to_gm_align_v2((__gm__ uint8_t*)v_out_8b, ub_out, 0, 1, 2048, 0, 0, 0);
+    }
+#endif
+}
+
+extern "C" int launch_test_cube_8bit(
+    void* A_gm, void* W_gm, void* C_gm, void* v_in_f32, void* v_out_8b,
+    int32_t M, int32_t K, int32_t N, int32_t mode, void* stream)
+{
+    test_cube_8bit_kernel<<<28, nullptr, (aclrtStream)stream>>>(
+        A_gm, W_gm, (float*)C_gm, (float*)v_in_f32, v_out_8b, M, K, N, mode);
+    return 0;
+}

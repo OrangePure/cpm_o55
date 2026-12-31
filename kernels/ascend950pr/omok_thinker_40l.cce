@@ -1,0 +1,1538 @@
+// =============================================================================
+// OMOK MegaKernel #2: omok_thinker_40l (TRUE One-Model-One-Kernel on Ascend 950PR)
+// Executes ALL 40 layers of MiniCPM-o 5.5 Thinker (Qwen3.5-MoE 35B-A3B):
+//   - 30 GDN layers (Fused 12352x2048 proj + Conv1d/SiLU + 128x128 UB-resident
+//     Gated Delta Rule + Gated RMSNorm + 2048x4096 out_proj)
+//   - 10 Full-Attn layers (Fused 9216x2048 Q+Gate+K+V proj + Q/K RMSNorm +
+//     Partial M-RoPE(64) + GQA 16Q/2KV(256) + Sigmoid Gate + 2048x4096 o_proj)
+//   - 40 MoE layers (Fused 256-expert Router + Shared Gate + Dynamic Active-Expert
+//     Batched Cube GEMMs ZERO-COPY on model weights + SwiGLU + Shared Expert)
+//   - 81 Qwen3.5 Zero-Centered RMSNorms (input, post, final)
+// ALL inside ONE SINGLE persistent __mix__(1, 2) launch (28 AIC + 56 AIV)!
+// Supports B = 1 .. 32 concurrent streams!
+// =============================================================================
+#include <acl/acl.h>
+#include <cstdint>
+
+constexpr int kLayers    = 40;
+constexpr int kH         = 2048;
+constexpr int kGdnInN    = 12352; // 8192 qkv + 4096 z + 32 a + 32 b
+constexpr int kFaInN     = 9216;  // 8192 q+gate + 512 k + 512 v
+constexpr int kAttnDim   = 4096;  // 32*128 (GDN) and 16*256 (Full-Attn)
+constexpr int kRouterN   = 320;   // 256 experts + row 256 shared_gate + 63 pad
+constexpr int kNumExp    = 256;
+constexpr int kTopK      = 8;
+constexpr int kMoeI      = 512;
+constexpr int kMoeGU     = 1024;
+constexpr float kRmsEps  = 1e-6f;
+constexpr float kL2Eps   = 1e-6f;
+constexpr float kGdnQScale = 0.08838834764831845f; // 1.0f / sqrt(128.0f)
+constexpr float kFaScale   = 0.0625f;              // 1.0f / sqrt(256.0f)
+
+struct LayerDesc {
+    int32_t is_full_attn;
+    int32_t sub_idx;
+    uint64_t norm_in;       // [2048] FP32 (1+w)
+    uint64_t norm_post;     // [2048] FP32 (1+w)
+    uint64_t W_in;          // [12352, 2048] or [9216, 2048] BF16
+    uint64_t W_out;         // [2048, 4096] BF16
+    uint64_t conv_w;        // [8192, 4] FP32
+    uint64_t A_neg_exp;     // [32] FP32 (-exp(A_log))
+    uint64_t dt_bias;       // [32] FP32
+    uint64_t gdn_norm_w;    // [128] FP32
+    uint64_t q_norm_w;      // [256] FP32 (1+w)
+    uint64_t k_norm_w;      // [256] FP32 (1+w)
+    uint64_t W_router;      // [320, 2048] BF16
+    uint64_t W_exp_gu;      // [256, 1024, 2048] BF16 (ZERO COPY)
+    uint64_t W_exp_down;    // [256, 2048, 512] BF16 (ZERO COPY)
+    uint64_t W_sh_gu;       // [1024, 2048] BF16
+    uint64_t W_sh_down;     // [2048, 512] BF16
+};
+
+// --- Hardware Global & Intra-Block Sync Helpers (verified on dav-3510) ---
+[aicore] inline void sync_all_aic(uint16_t flag_id) {
+    uint64_t cfg = 0x1ULL | (0x0ULL << 4) | ((uint64_t)(flag_id & 0xf) << 8);
+    ffts_cross_core_sync(PIPE_FIX, cfg);
+    wait_flag_dev(PIPE_S, flag_id);
+}
+
+[aicore] inline void sync_all_aiv(uint16_t flag_id) {
+    uint64_t cfg = 0x1ULL | (0x0ULL << 4) | ((uint64_t)(flag_id & 0xf) << 8);
+    ffts_cross_core_sync(PIPE_MTE3, cfg);
+    wait_flag_dev(PIPE_S, flag_id);
+}
+
+[aicore] inline void handoff_v2c_aiv(int sub) {
+    pipe_barrier(PIPE_ALL);
+    sync_all_aiv(3);
+    set_intra_block(PIPE_MTE3, 1 + sub * 16);
+}
+[aicore] inline void handoff_v2c_aic() {
+    wait_intra_block(PIPE_S, 1);
+    wait_intra_block(PIPE_S, 17);
+}
+
+[aicore] inline void handoff_c2v_aic() {
+    pipe_barrier(PIPE_ALL);
+    sync_all_aic(2);
+    set_intra_block(PIPE_FIX, 0);
+    set_intra_block(PIPE_FIX, 16);
+}
+[aicore] inline void handoff_c2v_aiv(int sub) {
+    wait_intra_block(PIPE_S, 0 + sub * 16);
+}
+
+#if defined(__DAV_CUBE__)
+[aicore] inline void load_nz_strided(__cbuf__ bfloat16_t* dst, __gm__ bfloat16_t* src,
+    int rows, int cols, int src_cols, int dst_rows) {
+    set_mte2_nz_para((static_cast<uint64_t>(dst_rows) << 32) | (uint64_t{1} << 16) | 1);
+    copy_gm_to_cbuf_multi_nd2nz((__cbuf__ half*)dst, (__gm__ half*)src,
+        0, src_cols * 2, 0, rows, cols, 0, false);
+}
+
+// =============================================================================
+// Software-Pipelined Dense Cube GEMM: C[M_real, N] = A[M_real, K] @ W[N, K]^T
+//   Supports K in {512, 2048, 4096}, M_pad in {16, 32}, BN = 64, BK_SEG = 512.
+//   L1 Bank 0 (0..256KB): A[M_pad, K] loaded ONCE (max 32*4096*2 = 256 KB!!).
+//   L1 Bank 1 (256..512KB): double-buffered W[2, BN, 512] (2 * 64KB = 128 KB!).
+//   Full MTE2 || MTE1 || MAD || FixPipe overlap across (nt, ks) segments!
+// =============================================================================
+template <int BN>
+[aicore] inline void cube_gemm_dense_pipe(
+    __gm__ bfloat16_t* A,   // [M_pad, K]
+    __gm__ bfloat16_t* W,   // [N, K]
+    __gm__ float* C,        // [M_pad, N]
+    int M_real, int M_pad, int K, int N, int bid)
+{
+    constexpr int K_SEG = 512;
+    constexpr int BK    = 256;
+    const int n_tiles = N / BN;
+    const int k_segs  = K / K_SEG;
+    if (bid >= n_tiles) return;
+
+    __cbuf__ bfloat16_t* l1_a = (__cbuf__ bfloat16_t*)get_imm(0);
+    __cbuf__ bfloat16_t* l1_b[2] = {
+        (__cbuf__ bfloat16_t*)get_imm(262144),
+        (__cbuf__ bfloat16_t*)get_imm(262144 + BN * K_SEG * 2)
+    };
+    __ca__ bfloat16_t* l0a[2] = {
+        (__ca__ bfloat16_t*)get_imm(0),
+        (__ca__ bfloat16_t*)get_imm(32 * BK * 2)
+    };
+    __cb__ bfloat16_t* l0b[2] = {
+        (__cb__ bfloat16_t*)get_imm(0),
+        (__cb__ bfloat16_t*)get_imm(BN * BK * 2)
+    };
+    __cc__ float* l0c[2] = {
+        (__cc__ float*)get_imm(0),
+        (__cc__ float*)get_imm(32768)
+    };
+
+    // Load ALL of A [M_real -> M_pad, K] into L1 Bank 0 ONCE!
+    for (int ks = 0; ks < k_segs; ++ks) {
+        load_nz_strided(l1_a + ks * M_pad * K_SEG, A + ks * K_SEG, M_real, K_SEG, K, M_pad);
+    }
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+
+    int my_tiles = (n_tiles - 1 - bid) / 28 + 1;
+    int total_segs = my_tiles * k_segs;
+
+    // Prologue: prefetch first segment
+    load_nz_strided(l1_b[0], W + (int64_t)bid * BN * K, BN, K_SEG, K, BN);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+
+    for (int seg = 0; seg < total_segs; ++seg) {
+        int cur = seg & 1;
+        int nxt = cur ^ 1;
+        int idx = seg / k_segs;
+        int ks  = seg % k_segs;
+        int cbuf_id = idx & 1;
+
+        if (seg + 1 < total_segs) {
+            if (seg >= 1) {
+                wait_flag(PIPE_MTE1, PIPE_MTE2, nxt ? EVENT_ID7 : EVENT_ID6);
+            }
+            int idx_n = (seg + 1) / k_segs;
+            int ks_n  = (seg + 1) % k_segs;
+            int nt_n  = bid + idx_n * 28;
+            load_nz_strided(l1_b[nxt], W + (int64_t)nt_n * BN * K + ks_n * K_SEG, BN, K_SEG, K, BN);
+            set_flag(PIPE_MTE2, PIPE_MTE1, nxt ? EVENT_ID1 : EVENT_ID0);
+        }
+
+        wait_flag(PIPE_MTE2, PIPE_MTE1, cur ? EVENT_ID1 : EVENT_ID0);
+        if (ks == 0 && idx >= 2) {
+            wait_flag(PIPE_FIX, PIPE_M, cbuf_id ? EVENT_ID3 : EVENT_ID2);
+        }
+
+        __cbuf__ bfloat16_t* a_seg = l1_a + ks * M_pad * K_SEG;
+        // 2 chunks of BK=256 inside K_SEG=512
+        for (int kt = 0; kt < 2; ++kt) {
+            load_cbuf_to_ca(l0a[kt], a_seg + kt * M_pad * BK,
+                0, 0, M_pad / 16, BK / 16, M_pad / 16, M_pad / 16, 0);
+            load_cbuf_to_cb(l0b[kt], l1_b[cur] + kt * BN * BK,
+                0, 0, BN / 16, BK / 16, BN / 16, BN / 16, false);
+            set_flag(PIPE_MTE1, PIPE_M, kt ? EVENT_ID3 : EVENT_ID2);
+            wait_flag(PIPE_MTE1, PIPE_M, kt ? EVENT_ID3 : EVENT_ID2);
+            mad(l0c[cbuf_id], l0a[kt], l0b[kt], M_pad, BK, BN, 0, false, false, (ks == 0 && kt == 0));
+            set_flag(PIPE_M, PIPE_MTE1, kt ? EVENT_ID5 : EVENT_ID4);
+        }
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID5);
+        set_flag(PIPE_MTE1, PIPE_MTE2, cur ? EVENT_ID7 : EVENT_ID6);
+
+        if (ks + 1 == k_segs) {
+            int nt = bid + idx * 28;
+            set_flag(PIPE_M, PIPE_FIX, cbuf_id ? EVENT_ID1 : EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_FIX, cbuf_id ? EVENT_ID1 : EVENT_ID0);
+            set_loop3_para(uint64_t{1});
+            copy_matrix_cc_to_gm(C + nt * BN, l0c[cbuf_id], 0,
+                BN, M_real, N, M_pad, 0, 0, 0, 0, 0, false, true,
+                0, 0, false, false, 0, false, false, false, false, false, false);
+            set_flag(PIPE_FIX, PIPE_M, cbuf_id ? EVENT_ID3 : EVENT_ID2);
+        }
+    }
+
+    if (my_tiles >= 2) {
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID3);
+    } else {
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+    }
+    if (total_segs >= 2) {
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+    } else {
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+    }
+}
+
+// =============================================================================
+// Dynamic Batched MoE Gate+Up GEMM v2 (BN=128, Full Cross-Tile Pipelining + L0C DB!):
+//   For active expert e_idx in [0..E_act-1]: W_exp_gu[eid] [1024, 2048]
+//   For e_idx == E_act: W_sh_gu [1024, 2048] on ws_xnorm[0..B-1] -> ws_sh_gu
+//   BN = 128 -> 8 N-tiles/expert, 64KB/128KB MTE2 bursts, full MTE2||MTE1||MAD||FixPipe!
+// =============================================================================
+[aicore] inline void cube_moe_gu_all(
+    __gm__ bfloat16_t* ws_moe_in,   // [256, 2048]
+    __gm__ bfloat16_t* ws_xnorm,    // [M_pad, 2048]
+    __gm__ bfloat16_t* W_exp_gu,    // [256, 1024, 2048]
+    __gm__ bfloat16_t* W_sh_gu,     // [1024, 2048]
+    __gm__ float* ws_moe_gu,        // [256, 1024]
+    __gm__ float* ws_sh_gu,         // [M_pad, 1024]
+    __gm__ int32_t* ws_num_active,  // [16]
+    __gm__ int32_t* ws_active_eids, // [256]
+    __gm__ int32_t* ws_exp_offsets, // [256]
+    __gm__ int32_t* ws_exp_counts,  // [256]
+    int B, int bid)
+{
+    constexpr int BN = 128;
+    constexpr int K_SEG = 512;
+    constexpr int BK = 256;
+    constexpr int kNTilesPerExp = kMoeGU / BN; // 8
+    constexpr int kKSegs = kH / K_SEG;         // 4
+
+    const int E_act = ws_num_active[0];
+    const int total_tasks = (E_act + 1) * kNTilesPerExp;
+    if (bid >= total_tasks) return;
+
+    // L1 Bank 0 (0..256KB): double-buffered A [2, 32, 512] = 64 KB (loaded per segment along with B!)
+    // L1 Bank 1 (256..512KB): double-buffered W [2, 128, 512] = 2 * 128 KB = 256 KB (EXACT fit in Bank 1!)
+    __cbuf__ bfloat16_t* l1_a[2] = {
+        (__cbuf__ bfloat16_t*)get_imm(0),
+        (__cbuf__ bfloat16_t*)get_imm(32 * K_SEG * 2) // 32 KB
+    };
+    __cbuf__ bfloat16_t* l1_b[2] = {
+        (__cbuf__ bfloat16_t*)get_imm(262144),
+        (__cbuf__ bfloat16_t*)get_imm(262144 + BN * K_SEG * 2) // 128 KB
+    };
+    __ca__ bfloat16_t* l0a[2] = {
+        (__ca__ bfloat16_t*)get_imm(0),
+        (__ca__ bfloat16_t*)get_imm(32 * BK * 2)
+    };
+    // L0B is 64 KB: BN=128 * BK=256 * 2B = 64 KB -> single L0B buffer (2x faster MTE2 burst!)
+    __cb__ bfloat16_t* l0b = (__cb__ bfloat16_t*)get_imm(0);
+    // L0C double-buffered [2, 32, 128] FP32 = 2 * 16 KB
+    __cc__ float* l0c[2] = {
+        (__cc__ float*)get_imm(0),
+        (__cc__ float*)get_imm(32768)
+    };
+
+    // Contiguous partitioning of tasks across 28 AICs -> same AIC handles consecutive N-tiles!
+    int base_tasks = total_tasks / 28;
+    int rem_tasks  = total_tasks % 28;
+    int t_start = bid * base_tasks + (bid < rem_tasks ? bid : rem_tasks);
+    int my_tasks = base_tasks + (bid < rem_tasks ? 1 : 0);
+    if (my_tasks == 0) return;
+
+    const int total_segs = my_tasks * kKSegs;
+
+    #define ISSUE_MOE_GU_LOAD(seg_id, slot) do { \
+        int _idx   = (seg_id) >> 2; \
+        int _ks    = (seg_id) & 3; \
+        int _task  = t_start + _idx; \
+        int _e_idx = _task / kNTilesPerExp; \
+        int _nt    = _task % kNTilesPerExp; \
+        int _n0    = _nt * BN; \
+        if (_e_idx < E_act) { \
+            int _eid    = ws_active_eids[_e_idx]; \
+            int _off    = ws_exp_offsets[_e_idx]; \
+            int _m_real = ws_exp_counts[_e_idx]; \
+            int _m_pad  = (_m_real <= 16) ? 16 : 32; \
+            load_nz_strided(l1_a[(slot)], ws_moe_in + (int64_t)_off * kH + _ks * K_SEG, _m_real, K_SEG, kH, _m_pad); \
+            load_nz_strided(l1_b[(slot)], W_exp_gu + ((int64_t)_eid * kMoeGU + _n0) * kH + _ks * K_SEG, BN, K_SEG, kH, BN); \
+        } else { \
+            int _m_pad = (B <= 16) ? 16 : 32; \
+            load_nz_strided(l1_a[(slot)], ws_xnorm + _ks * K_SEG, B, K_SEG, kH, _m_pad); \
+            load_nz_strided(l1_b[(slot)], W_sh_gu + (int64_t)_n0 * kH + _ks * K_SEG, BN, K_SEG, kH, BN); \
+        } \
+    } while (0)
+
+    // Prologue: prefetch seg 0
+    ISSUE_MOE_GU_LOAD(0, 0);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+
+    for (int seg = 0; seg < total_segs; ++seg) {
+        int cur = seg & 1;
+        int nxt = cur ^ 1;
+        int idx = seg >> 2;
+        int ks  = seg & 3;
+        int cbuf_id = idx & 1;
+
+        // Overlap next segment's 128 KB MTE2 with current segment's MTE1 + MAD!
+        if (seg + 1 < total_segs) {
+            if (seg >= 1) wait_flag(PIPE_MTE1, PIPE_MTE2, nxt ? EVENT_ID7 : EVENT_ID6);
+            ISSUE_MOE_GU_LOAD(seg + 1, nxt);
+            set_flag(PIPE_MTE2, PIPE_MTE1, nxt ? EVENT_ID1 : EVENT_ID0);
+        }
+
+        wait_flag(PIPE_MTE2, PIPE_MTE1, cur ? EVENT_ID1 : EVENT_ID0);
+        if (ks == 0 && idx >= 2) {
+            wait_flag(PIPE_FIX, PIPE_M, cbuf_id ? EVENT_ID3 : EVENT_ID2);
+        }
+
+        int task  = t_start + idx;
+        int e_idx = task / kNTilesPerExp;
+        int nt    = task % kNTilesPerExp;
+        int n0    = nt * BN;
+        int m_real = (e_idx < E_act) ? ws_exp_counts[e_idx] : B;
+        int m_pad  = (m_real <= 16) ? 16 : 32;
+
+        for (int kt = 0; kt < 2; ++kt) {
+            if (kt == 1) wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
+            load_cbuf_to_ca(l0a[kt], l1_a[cur] + kt * m_pad * BK,
+                0, 0, m_pad / 16, BK / 16, m_pad / 16, m_pad / 16, 0);
+            load_cbuf_to_cb(l0b, l1_b[cur] + kt * BN * BK,
+                0, 0, BN / 16, BK / 16, BN / 16, BN / 16, false);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID2);
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID2);
+            mad(l0c[cbuf_id], l0a[kt], l0b, m_pad, BK, BN, 0, false, false, (ks == 0 && kt == 0));
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
+        }
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
+        set_flag(PIPE_MTE1, PIPE_MTE2, cur ? EVENT_ID7 : EVENT_ID6);
+
+        if (ks == 3) {
+            __gm__ float* C_ptr = (e_idx < E_act)
+                ? (ws_moe_gu + (int64_t)ws_exp_offsets[e_idx] * kMoeGU + n0)
+                : (ws_sh_gu + n0);
+            set_flag(PIPE_M, PIPE_FIX, cbuf_id ? EVENT_ID1 : EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_FIX, cbuf_id ? EVENT_ID1 : EVENT_ID0);
+            set_loop3_para(uint64_t{1});
+            copy_matrix_cc_to_gm(C_ptr, l0c[cbuf_id], 0,
+                BN, m_real, kMoeGU, m_pad, 0, 0, 0, 0, 0, false, true,
+                0, 0, false, false, 0, false, false, false, false, false, false);
+            set_flag(PIPE_FIX, PIPE_M, cbuf_id ? EVENT_ID3 : EVENT_ID2);
+        }
+    }
+
+    if (my_tasks >= 2) {
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID3);
+    } else {
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+    }
+    if (total_segs >= 2) {
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+    } else {
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+    }
+}
+
+// =============================================================================
+// Dynamic Batched MoE Down GEMM v2 (BN=128, 128KB CONTIGUOUS MTE2 bursts!):
+//   K = 512 (CONTIGUOUS!!), N = 2048, BN = 128 -> 16 N-tiles per expert!
+//   Every tile loads ONE contiguous 128 KB burst (128 x 512 x 2 B) with FULL
+//   cross-tile MTE2 || MTE1/MAD || FixPipe overlap!!
+// =============================================================================
+[aicore] inline void cube_moe_down_all(
+    __gm__ bfloat16_t* ws_moe_mid,  // [256, 512]
+    __gm__ bfloat16_t* ws_sh_mid,   // [M_pad, 512]
+    __gm__ bfloat16_t* W_exp_down,  // [256, 2048, 512]
+    __gm__ bfloat16_t* W_sh_down,   // [2048, 512]
+    __gm__ float* ws_moe_down,      // [256, 2048]
+    __gm__ float* ws_sh_down,       // [M_pad, 2048]
+    __gm__ int32_t* ws_num_active,  // [16]
+    __gm__ int32_t* ws_active_eids, // [256]
+    __gm__ int32_t* ws_exp_offsets, // [256]
+    __gm__ int32_t* ws_exp_counts,  // [256]
+    int B, int bid)
+{
+    constexpr int BN = 128;
+    constexpr int BK = 256;
+    constexpr int kNTilesPerExp = kH / BN; // 16
+    const int E_act = ws_num_active[0];
+    const int total_tasks = (E_act + 1) * kNTilesPerExp;
+    if (bid >= total_tasks) return;
+
+    __cbuf__ bfloat16_t* l1_a[2] = {
+        (__cbuf__ bfloat16_t*)get_imm(0),
+        (__cbuf__ bfloat16_t*)get_imm(32 * kMoeI * 2) // 32 KB
+    };
+    __cbuf__ bfloat16_t* l1_b[2] = {
+        (__cbuf__ bfloat16_t*)get_imm(262144),
+        (__cbuf__ bfloat16_t*)get_imm(262144 + BN * kMoeI * 2) // 128 KB (2x128KB = 256KB exact Bank 1!)
+    };
+    __ca__ bfloat16_t* l0a[2] = {
+        (__ca__ bfloat16_t*)get_imm(0),
+        (__ca__ bfloat16_t*)get_imm(32 * BK * 2)
+    };
+    __cb__ bfloat16_t* l0b = (__cb__ bfloat16_t*)get_imm(0);
+    __cc__ float* l0c[2] = {
+        (__cc__ float*)get_imm(0),
+        (__cc__ float*)get_imm(32768)
+    };
+
+    int base_tasks = total_tasks / 28;
+    int rem_tasks  = total_tasks % 28;
+    int t_start = bid * base_tasks + (bid < rem_tasks ? bid : rem_tasks);
+    int my_tasks = base_tasks + (bid < rem_tasks ? 1 : 0);
+    if (my_tasks == 0) return;
+
+    #define ISSUE_MOE_DOWN_LOAD(task_id, slot) do { \
+        int _e_idx = (task_id) / kNTilesPerExp; \
+        int _nt    = (task_id) % kNTilesPerExp; \
+        int _n0    = _nt * BN; \
+        if (_e_idx < E_act) { \
+            int _eid    = ws_active_eids[_e_idx]; \
+            int _off    = ws_exp_offsets[_e_idx]; \
+            int _m_real = ws_exp_counts[_e_idx]; \
+            int _m_pad  = (_m_real <= 16) ? 16 : 32; \
+            load_nz_strided(l1_a[(slot)], ws_moe_mid + (int64_t)_off * kMoeI, _m_real, kMoeI, kMoeI, _m_pad); \
+            load_nz_strided(l1_b[(slot)], W_exp_down + ((int64_t)_eid * kH + _n0) * kMoeI, BN, kMoeI, kMoeI, BN); \
+        } else { \
+            int _m_pad = (B <= 16) ? 16 : 32; \
+            load_nz_strided(l1_a[(slot)], ws_sh_mid, B, kMoeI, kMoeI, _m_pad); \
+            load_nz_strided(l1_b[(slot)], W_sh_down + (int64_t)_n0 * kMoeI, BN, kMoeI, kMoeI, BN); \
+        } \
+    } while (0)
+
+    ISSUE_MOE_DOWN_LOAD(t_start, 0);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+
+    for (int idx = 0; idx < my_tasks; ++idx) {
+        int cur = idx & 1;
+        int nxt = cur ^ 1;
+        int task = t_start + idx;
+        int e_idx = task / kNTilesPerExp;
+        int nt    = task % kNTilesPerExp;
+        int n0    = nt * BN;
+
+        if (idx + 1 < my_tasks) {
+            if (idx >= 1) wait_flag(PIPE_MTE1, PIPE_MTE2, nxt ? EVENT_ID7 : EVENT_ID6);
+            ISSUE_MOE_DOWN_LOAD(t_start + idx + 1, nxt);
+            set_flag(PIPE_MTE2, PIPE_MTE1, nxt ? EVENT_ID1 : EVENT_ID0);
+        }
+
+        wait_flag(PIPE_MTE2, PIPE_MTE1, cur ? EVENT_ID1 : EVENT_ID0);
+        if (idx >= 2) wait_flag(PIPE_FIX, PIPE_M, cur ? EVENT_ID3 : EVENT_ID2);
+
+        int m_real = (e_idx < E_act) ? ws_exp_counts[e_idx] : B;
+        int m_pad  = (m_real <= 16) ? 16 : 32;
+        __gm__ float* C_ptr = (e_idx < E_act)
+            ? (ws_moe_down + (int64_t)ws_exp_offsets[e_idx] * kH + n0)
+            : (ws_sh_down + n0);
+
+        for (int kt = 0; kt < 2; ++kt) {
+            if (kt == 1) wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
+            load_cbuf_to_ca(l0a[kt], l1_a[cur] + kt * m_pad * BK,
+                0, 0, m_pad / 16, BK / 16, m_pad / 16, m_pad / 16, 0);
+            load_cbuf_to_cb(l0b, l1_b[cur] + kt * BN * BK,
+                0, 0, BN / 16, BK / 16, BN / 16, BN / 16, false);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID2);
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID2);
+            mad(l0c[cur], l0a[kt], l0b, m_pad, BK, BN, 0, false, false, kt == 0);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
+        }
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
+        set_flag(PIPE_MTE1, PIPE_MTE2, cur ? EVENT_ID7 : EVENT_ID6);
+
+        set_flag(PIPE_M, PIPE_FIX, cur ? EVENT_ID1 : EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_FIX, cur ? EVENT_ID1 : EVENT_ID0);
+        set_loop3_para(uint64_t{1});
+        copy_matrix_cc_to_gm(C_ptr, l0c[cur], 0,
+            BN, m_real, kH, m_pad, 0, 0, 0, 0, 0, false, true,
+            0, 0, false, false, 0, false, false, false, false, false, false);
+        set_flag(PIPE_FIX, PIPE_M, cur ? EVENT_ID3 : EVENT_ID2);
+    }
+
+    if (my_tasks >= 2) {
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID3);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+    } else {
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID2);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+    }
+}
+#endif
+
+#if defined(__DAV_VEC__)
+[aicore] inline float fast_rsqrt(float x) {
+    union { float f; uint32_t i; } u;
+    u.f = x;
+    u.i = 0x5f3759dfU - (u.i >> 1);
+    float y = u.f;
+    float x2 = x * 0.5f;
+    y = y * (1.5f - x2 * y * y);
+    y = y * (1.5f - x2 * y * y);
+    y = y * (1.5f - x2 * y * y);
+    return y;
+}
+
+[aicore] inline float fast_expf(float x) {
+    if (x < -87.3f) return 0.0f;
+    if (x > 88.0f) x = 88.0f;
+    constexpr float kInvLn2 = 1.4426950408889634f;
+    constexpr float kLn2Hi  = 0.693145751953125f;
+    constexpr float kLn2Lo  = 1.4286068203094172e-6f;
+    float kf = x * kInvLn2;
+    int k = (kf >= 0.0f) ? (int)(kf + 0.5f) : (int)(kf - 0.5f);
+    float r = (x - k * kLn2Hi) - k * kLn2Lo;
+    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.008333334f))));
+    union { float f; uint32_t i; } u;
+    u.i = (uint32_t)(k + 127) << 23;
+    return p * u.f;
+}
+
+[aicore] inline float fast_logf(float x) {
+    // IEEE-754 log(x) for softplus(x) = log(1 + exp(x)) when x < 20
+    union { float f; uint32_t i; } u;
+    u.f = x;
+    int e = (int)((u.i >> 23) & 0xff) - 127;
+    u.i = (u.i & 0x007fffffU) | 0x3f800000U;
+    float m = u.f; // [1, 2)
+    float t = (m - 1.0f) / (m + 1.0f);
+    float t2 = t * t;
+    float ln_m = 2.0f * t * (1.0f + t2 * (0.33333334f + t2 * (0.2f + t2 * 0.14285715f)));
+    return (float)e * 0.6931471805599453f + ln_m;
+}
+
+[aicore] inline float fast_softplus(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return fast_expf(x);
+    return fast_logf(1.0f + fast_expf(x));
+}
+
+[aicore] inline float fast_sigmoid(float x) {
+    return 1.0f / (1.0f + fast_expf(-x));
+}
+
+__simd_vf__ inline void vf_bf16_to_f32(__ubuf__ bfloat16_t* src, __ubuf__ float* dst, int n) {
+    vector_bf16 sb;
+    vector_f32 sf;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    #pragma unroll 1
+    for (int j = 0; j < n; j += 64) {
+        vlds(sb, src + j, 0, __cce_simd::UNPK_B16);
+        vcvt(sf, sb, m, __cce_simd::PART_EVEN);
+        vsts(sf, dst + j, 0, __cce_simd::NORM_B32, m);
+    }
+}
+
+__simd_vf__ inline void vf_f32_to_bf16(__ubuf__ float* src, __ubuf__ bfloat16_t* dst, int n) {
+    vector_f32 x;
+    vector_bf16 b;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    #pragma unroll 1
+    for (int j = 0; j < n; j += 64) {
+        vlds(x, src + j, 0, __cce_simd::NORM);
+        vcvt(b, x, m, __cce_simd::RoundRType(), __cce_simd::RS_DISABLE, __cce_simd::PART_EVEN);
+        vsts(b, dst + j, 0, __cce_simd::PK_B32, m);
+    }
+}
+
+__simd_vf__ inline void vf_sumsq_n(__ubuf__ float* x, __ubuf__ float* sq_scalar, int n) {
+    vector_f32 v, acc, s;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vlds(v, x, 0, __cce_simd::NORM);
+    vmul(acc, v, v, m);
+    #pragma unroll 1
+    for (int j = 64; j < n; j += 64) {
+        vlds(v, x + j, 0, __cce_simd::NORM);
+        vmula(acc, v, v, m);
+    }
+    vcadd(s, acc, m);
+    vsts(s, sq_scalar, 0, __cce_simd::ONEPT_B32, m);
+}
+
+__simd_vf__ inline void vf_rmsnorm_apply_n(
+    __ubuf__ float* x, __ubuf__ float* w, __ubuf__ bfloat16_t* out, float rstd, int n) {
+    vector_f32 vx, vw, vr;
+    vector_bf16 vb;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(vr, rstd);
+    #pragma unroll 1
+    for (int j = 0; j < n; j += 64) {
+        vlds(vx, x + j, 0, __cce_simd::NORM);
+        vlds(vw, w + j, 0, __cce_simd::NORM);
+        vmul(vx, vx, vr, m);
+        vmul(vx, vx, vw, m);
+        vcvt(vb, vx, m, __cce_simd::RoundRType(), __cce_simd::RS_DISABLE, __cce_simd::PART_EVEN);
+        vsts(vb, out + j, 0, __cce_simd::PK_B32, m);
+    }
+}
+
+__simd_vf__ inline void vf_rmsnorm_apply_f32_n(
+    __ubuf__ float* x, __ubuf__ float* w, float rstd, int n) {
+    vector_f32 vx, vw, vr;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(vr, rstd);
+    #pragma unroll 1
+    for (int j = 0; j < n; j += 64) {
+        vlds(vx, x + j, 0, __cce_simd::NORM);
+        vlds(vw, w + j, 0, __cce_simd::NORM);
+        vmul(vx, vx, vr, m);
+        vmul(vx, vx, vw, m);
+        vsts(vx, x + j, 0, __cce_simd::NORM_B32, m);
+    }
+}
+
+__simd_vf__ inline void vf_residual_add_n(
+    __ubuf__ float* h_f32, __ubuf__ float* delta_f32, __ubuf__ bfloat16_t* h_bf16, int n) {
+    vector_f32 vh, vd;
+    vector_bf16 vb;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    #pragma unroll 1
+    for (int j = 0; j < n; j += 64) {
+        vlds(vh, h_f32 + j, 0, __cce_simd::NORM);
+        vlds(vd, delta_f32 + j, 0, __cce_simd::NORM);
+        vadd(vh, vh, vd, m);
+        vsts(vh, h_f32 + j, 0, __cce_simd::NORM_B32, m);
+        vcvt(vb, vh, m, __cce_simd::RoundRType(), __cce_simd::RS_DISABLE, __cce_simd::PART_EVEN);
+        vsts(vb, h_bf16 + j, 0, __cce_simd::PK_B32, m);
+    }
+}
+
+__simd_vf__ inline void vf_weighted_accum_2048(
+    __ubuf__ float* acc, __ubuf__ float* src, float w) {
+    vector_f32 va, vs, vw;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(vw, w);
+    #pragma unroll 1
+    for (int j = 0; j < kH; j += 64) {
+        vlds(va, acc + j, 0, __cce_simd::NORM);
+        vlds(vs, src + j, 0, __cce_simd::NORM);
+        vmula(va, vs, vw, m);
+        vsts(va, acc + j, 0, __cce_simd::NORM_B32, m);
+    }
+}
+
+__simd_vf__ inline void vf_swiglu(
+    __ubuf__ float* gate, __ubuf__ float* up, __ubuf__ bfloat16_t* out, int n) {
+    vector_f32 g, u, ng, e, one, neg_one, sig;
+    vector_bf16 vb;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(one, 1.0f);
+    vbr(neg_one, -1.0f);
+    #pragma unroll 1
+    for (int j = 0; j < n; j += 64) {
+        vlds(g, gate + j, 0, __cce_simd::NORM);
+        vlds(u, up + j, 0, __cce_simd::NORM);
+        vmul(ng, g, neg_one, m);
+        vexp(e, ng, m);
+        vadd(e, e, one, m);
+        vdiv(sig, g, e, m);
+        vmul(sig, sig, u, m);
+        vcvt(vb, sig, m, __cce_simd::RoundRType(), __cce_simd::RS_DISABLE, __cce_simd::PART_EVEN);
+        vsts(vb, out + j, 0, __cce_simd::PK_B32, m);
+    }
+}
+
+// --- UB-Resident 128x128 Gated Delta Rule (100% SIMD, 2 passes over 64KB UB!) ---
+// State S[128, 128] FP32 lives ENTIRELY in UB (64 KB out of 248 KB UB!!).
+__simd_vf__ inline void vf_gdn_state_pass1(
+    __ubuf__ float* S, __ubuf__ float* k_vec, float decay, __ubuf__ float* kv_mem)
+{
+    vector_f32 vdec, vk, vs0, vs1, acc0, acc1;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(vdec, decay);
+    vbr(acc0, 0.0f);
+    vbr(acc1, 0.0f);
+    #pragma unroll 1
+    for (int i = 0; i < 128; ++i) {
+        vlds(vs0, S + i * 128,      0, __cce_simd::NORM);
+        vlds(vs1, S + i * 128 + 64, 0, __cce_simd::NORM);
+        vmul(vs0, vs0, vdec, m);
+        vmul(vs1, vs1, vdec, m);
+        vsts(vs0, S + i * 128,      0, __cce_simd::NORM_B32, m);
+        vsts(vs1, S + i * 128 + 64, 0, __cce_simd::NORM_B32, m);
+        vlds(vk, k_vec + i, 0, __cce_simd::BRC_B32);
+        vmula(acc0, vs0, vk, m);
+        vmula(acc1, vs1, vk, m);
+    }
+    vsts(acc0, kv_mem,      0, __cce_simd::NORM_B32, m);
+    vsts(acc1, kv_mem + 64, 0, __cce_simd::NORM_B32, m);
+}
+
+__simd_vf__ inline void vf_gdn_state_pass2(
+    __ubuf__ float* S, __ubuf__ float* k_vec, __ubuf__ float* q_vec,
+    __ubuf__ float* v_vec, __ubuf__ float* kv_mem, float beta, __ubuf__ float* out_vec)
+{
+    vector_f32 vd0, vd1, vv0, vv1, vm0, vm1, vb, vk, vq, vs0, vs1, acc0, acc1;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(vb, beta);
+    vlds(vv0, v_vec,      0, __cce_simd::NORM);
+    vlds(vv1, v_vec + 64, 0, __cce_simd::NORM);
+    vlds(vm0, kv_mem,      0, __cce_simd::NORM);
+    vlds(vm1, kv_mem + 64, 0, __cce_simd::NORM);
+    vsub(vd0, vv0, vm0, m);
+    vsub(vd1, vv1, vm1, m);
+    vmul(vd0, vd0, vb, m);
+    vmul(vd1, vd1, vb, m);
+
+    vbr(acc0, 0.0f);
+    vbr(acc1, 0.0f);
+    #pragma unroll 1
+    for (int i = 0; i < 128; ++i) {
+        vlds(vs0, S + i * 128,      0, __cce_simd::NORM);
+        vlds(vs1, S + i * 128 + 64, 0, __cce_simd::NORM);
+        vlds(vk, k_vec + i, 0, __cce_simd::BRC_B32);
+        vmula(vs0, vd0, vk, m);
+        vmula(vs1, vd1, vk, m);
+        vsts(vs0, S + i * 128,      0, __cce_simd::NORM_B32, m);
+        vsts(vs1, S + i * 128 + 64, 0, __cce_simd::NORM_B32, m);
+        vlds(vq, q_vec + i, 0, __cce_simd::BRC_B32);
+        vmula(acc0, vs0, vq, m);
+        vmula(acc1, vs1, vq, m);
+    }
+    vsts(acc0, out_vec,      0, __cce_simd::NORM_B32, m);
+    vsts(acc1, out_vec + 64, 0, __cce_simd::NORM_B32, m);
+}
+
+// Qwen3_5MoeRMSNormGated(out[128], z[128], w[128]) -> dst_bf16[128]
+__simd_vf__ inline void vf_gdn_gated_rmsnorm_128(
+    __ubuf__ float* out, __ubuf__ float* z, __ubuf__ float* w,
+    float rstd, __ubuf__ bfloat16_t* dst)
+{
+    vector_f32 vo, vz, vw, vr, nz, e, one, neg_one, sig;
+    vector_bf16 vb;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(vr, rstd);
+    vbr(one, 1.0f);
+    vbr(neg_one, -1.0f);
+    #pragma unroll 1
+    for (int j = 0; j < 128; j += 64) {
+        vlds(vo, out + j, 0, __cce_simd::NORM);
+        vlds(vz, z + j,   0, __cce_simd::NORM);
+        vlds(vw, w + j,   0, __cce_simd::NORM);
+        vmul(vo, vo, vr, m);
+        vmul(vo, vo, vw, m);
+        vmul(nz, vz, neg_one, m);
+        vexp(e, nz, m);
+        vadd(e, e, one, m);
+        vdiv(sig, vz, e, m);
+        vmul(vo, vo, sig, m);
+        vcvt(vb, vo, m, __cce_simd::RoundRType(), __cce_simd::RS_DISABLE, __cce_simd::PART_EVEN);
+        vsts(vb, dst + j, 0, __cce_simd::PK_B32, m);
+    }
+}
+
+// SIMD 4-tap depthwise conv1d + SiLU on 128 channels (conv_state is [4, 128] where tap3=new!)
+__simd_vf__ inline void vf_conv4_silu_128(
+    __ubuf__ float* c0, __ubuf__ float* c1, __ubuf__ float* c2, __ubuf__ float* c3,
+    __ubuf__ float* w0, __ubuf__ float* w1, __ubuf__ float* w2, __ubuf__ float* w3,
+    __ubuf__ float* dst)
+{
+    vector_f32 x, w, acc, nx, e, one, neg_one;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(one, 1.0f);
+    vbr(neg_one, -1.0f);
+    #pragma unroll 1
+    for (int j = 0; j < 128; j += 64) {
+        vlds(x, c0 + j, 0, __cce_simd::NORM); vlds(w, w0 + j, 0, __cce_simd::NORM); vmul(acc, x, w, m);
+        vlds(x, c1 + j, 0, __cce_simd::NORM); vlds(w, w1 + j, 0, __cce_simd::NORM); vmula(acc, x, w, m);
+        vlds(x, c2 + j, 0, __cce_simd::NORM); vlds(w, w2 + j, 0, __cce_simd::NORM); vmula(acc, x, w, m);
+        vlds(x, c3 + j, 0, __cce_simd::NORM); vlds(w, w3 + j, 0, __cce_simd::NORM); vmula(acc, x, w, m);
+        vmul(nx, acc, neg_one, m);
+        vexp(e, nx, m);
+        vadd(e, e, one, m);
+        vdiv(acc, acc, e, m);
+        vsts(acc, dst + j, 0, __cce_simd::NORM_B32, m);
+    }
+}
+
+__simd_vf__ inline void vf_scale_128(__ubuf__ float* x, float scale) {
+    vector_f32 vx, vs;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(vs, scale);
+    #pragma unroll 1
+    for (int j = 0; j < 128; j += 64) {
+        vlds(vx, x + j, 0, __cce_simd::NORM);
+        vmul(vx, vx, vs, m);
+        vsts(vx, x + j, 0, __cce_simd::NORM_B32, m);
+    }
+}
+
+// --- Full-Attention D=256 SIMD Flash-Decode helpers ---
+__simd_vf__ inline void vf_qk_scores_d256(
+    __ubuf__ float* q_f32, __ubuf__ bfloat16_t* k_bf16, __ubuf__ float* scores_out, int T)
+{
+    vector_f32 vq0, vq1, vq2, vq3, vk, acc, vs;
+    vector_bf16 vkb;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vlds(vq0, q_f32,       0, __cce_simd::NORM);
+    vlds(vq1, q_f32 + 64,  0, __cce_simd::NORM);
+    vlds(vq2, q_f32 + 128, 0, __cce_simd::NORM);
+    vlds(vq3, q_f32 + 192, 0, __cce_simd::NORM);
+    #pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        __ubuf__ bfloat16_t* row = k_bf16 + t * 256;
+        vlds(vkb, row,       0, __cce_simd::UNPK_B16); vcvt(vk, vkb, m, __cce_simd::PART_EVEN); vmul(acc, vq0, vk, m);
+        vlds(vkb, row + 64,  0, __cce_simd::UNPK_B16); vcvt(vk, vkb, m, __cce_simd::PART_EVEN); vmula(acc, vq1, vk, m);
+        vlds(vkb, row + 128, 0, __cce_simd::UNPK_B16); vcvt(vk, vkb, m, __cce_simd::PART_EVEN); vmula(acc, vq2, vk, m);
+        vlds(vkb, row + 192, 0, __cce_simd::UNPK_B16); vcvt(vk, vkb, m, __cce_simd::PART_EVEN); vmula(acc, vq3, vk, m);
+        vcadd(vs, acc, m);
+        vsts(vs, scores_out + t, 0, __cce_simd::ONEPT_B32, m);
+    }
+}
+
+__simd_vf__ inline void vf_chunk_softmax_64(
+    __ubuf__ float* scores, float prev_max, __ubuf__ float* w_out, __ubuf__ float* stats_out)
+{
+    vector_f32 vs, v_mx, vpmax, vw, vsum;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vlds(vs, scores, 0, __cce_simd::NORM);
+    vcmax(v_mx, vs, m);
+    vdup(v_mx, v_mx, m, __cce_simd::POS_LOWEST, __cce_simd::MODE_ZEROING);
+    vbr(vpmax, prev_max);
+    vmax(v_mx, v_mx, vpmax, m);
+    vsts(v_mx, stats_out, 0, __cce_simd::ONEPT_B32, m);
+    vsub(vs, vs, v_mx, m);
+    vexp(vw, vs, m);
+    vsts(vw, w_out, 0, __cce_simd::NORM_B32, m);
+    vcadd(vsum, vw, m);
+    vsts(vsum, stats_out + 1, 0, __cce_simd::ONEPT_B32, m);
+}
+
+__simd_vf__ inline void vf_pv_chunk_d256(
+    __ubuf__ float* acc, float alpha, __ubuf__ float* weights,
+    __ubuf__ bfloat16_t* v_bf16, int T)
+{
+    vector_f32 va0, va1, va2, va3, valpha, vv, vw;
+    vector_bf16 vvb;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(valpha, alpha);
+    vlds(va0, acc,       0, __cce_simd::NORM); vmul(va0, va0, valpha, m);
+    vlds(va1, acc + 64,  0, __cce_simd::NORM); vmul(va1, va1, valpha, m);
+    vlds(va2, acc + 128, 0, __cce_simd::NORM); vmul(va2, va2, valpha, m);
+    vlds(va3, acc + 192, 0, __cce_simd::NORM); vmul(va3, va3, valpha, m);
+    #pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        __ubuf__ bfloat16_t* row = v_bf16 + t * 256;
+        vlds(vw, weights + t, 0, __cce_simd::BRC_B32);
+        vlds(vvb, row,       0, __cce_simd::UNPK_B16); vcvt(vv, vvb, m, __cce_simd::PART_EVEN); vmula(va0, vv, vw, m);
+        vlds(vvb, row + 64,  0, __cce_simd::UNPK_B16); vcvt(vv, vvb, m, __cce_simd::PART_EVEN); vmula(va1, vv, vw, m);
+        vlds(vvb, row + 128, 0, __cce_simd::UNPK_B16); vcvt(vv, vvb, m, __cce_simd::PART_EVEN); vmula(va2, vv, vw, m);
+        vlds(vvb, row + 192, 0, __cce_simd::UNPK_B16); vcvt(vv, vvb, m, __cce_simd::PART_EVEN); vmula(va3, vv, vw, m);
+    }
+    vsts(va0, acc,       0, __cce_simd::NORM_B32, m);
+    vsts(va1, acc + 64,  0, __cce_simd::NORM_B32, m);
+    vsts(va2, acc + 128, 0, __cce_simd::NORM_B32, m);
+    vsts(va3, acc + 192, 0, __cce_simd::NORM_B32, m);
+}
+
+// Output * inv_l * sigmoid(gate) -> BF16[256]
+__simd_vf__ inline void vf_fa_gate_out_256(
+    __ubuf__ float* acc, __ubuf__ float* gate, float inv_l, __ubuf__ bfloat16_t* dst)
+{
+    vector_f32 va, vg, vs, ng, e, one, neg_one;
+    vector_bf16 vb;
+    vector_bool m = pset_b32(__cce_simd::PAT_ALL);
+    vbr(vs, inv_l);
+    vbr(one, 1.0f);
+    vbr(neg_one, -1.0f);
+    #pragma unroll 1
+    for (int j = 0; j < 256; j += 64) {
+        vlds(va, acc + j,  0, __cce_simd::NORM);
+        vlds(vg, gate + j, 0, __cce_simd::NORM);
+        vmul(va, va, vs, m);
+        vmul(ng, vg, neg_one, m);
+        vexp(e, ng, m);
+        vadd(e, e, one, m);
+        vdiv(va, va, e, m);
+        vcvt(vb, va, m, __cce_simd::RoundRType(), __cce_simd::RS_DISABLE, __cce_simd::PART_EVEN);
+        vsts(vb, dst + j, 0, __cce_simd::PK_B32, m);
+    }
+}
+
+// --- AIV RMSNorm / Residual+RMSNorm helpers for H = 2048 ---
+[aicore] inline void aiv_rmsnorm_2048(
+    __gm__ bfloat16_t* hidden, __gm__ float* norm_w, __gm__ bfloat16_t* x_norm,
+    int B, int vid)
+{
+    if (vid >= B) return;
+    __ubuf__ bfloat16_t* ub_in  = (__ubuf__ bfloat16_t*)get_imm(0);     // 4096 B
+    __ubuf__ float*      ub_f32 = (__ubuf__ float*)get_imm(4096);       // 8192 B
+    __ubuf__ float*      ub_w   = (__ubuf__ float*)get_imm(12288);      // 8192 B
+    __ubuf__ float*      ub_sq  = (__ubuf__ float*)get_imm(20480);      // 256 B
+    __ubuf__ bfloat16_t* ub_out = (__ubuf__ bfloat16_t*)get_imm(24576); // 4096 B
+
+    copy_gm_to_ubuf_align_v2(ub_in, hidden + (int64_t)vid * kH, 0, 1, kH * 2, 0, 0, false, 0, 0, 0);
+    copy_gm_to_ubuf_align_v2(ub_w,  norm_w,                     0, 1, kH * 4, 0, 0, false, 0, 0, 0);
+    pipe_barrier(PIPE_ALL);
+    vf_bf16_to_f32(ub_in, ub_f32, kH);
+    pipe_barrier(PIPE_ALL);
+    vf_sumsq_n(ub_f32, ub_sq, kH);
+    pipe_barrier(PIPE_ALL);
+    float rstd = fast_rsqrt(ub_sq[0] * (1.0f / (float)kH) + kRmsEps);
+    vf_rmsnorm_apply_n(ub_f32, ub_w, ub_out, rstd, kH);
+    pipe_barrier(PIPE_ALL);
+    copy_ubuf_to_gm_align_v2(x_norm + (int64_t)vid * kH, ub_out, 0, 1, kH * 2, 0, 0, 0);
+}
+
+[aicore] inline void aiv_residual_rmsnorm_2048(
+    __gm__ bfloat16_t* hidden, __gm__ float* delta, __gm__ float* norm_w, __gm__ bfloat16_t* x_norm,
+    int B, int vid)
+{
+    if (vid >= B) return;
+    __ubuf__ bfloat16_t* ub_in    = (__ubuf__ bfloat16_t*)get_imm(0);     // 4096 B
+    __ubuf__ float*      ub_h     = (__ubuf__ float*)get_imm(4096);       // 8192 B
+    __ubuf__ float*      ub_delta = (__ubuf__ float*)get_imm(12288);      // 8192 B
+    __ubuf__ float*      ub_w     = (__ubuf__ float*)get_imm(20480);      // 8192 B
+    __ubuf__ float*      ub_sq    = (__ubuf__ float*)get_imm(28672);      // 256 B
+    __ubuf__ bfloat16_t* ub_out   = (__ubuf__ bfloat16_t*)get_imm(32768); // 4096 B
+
+    copy_gm_to_ubuf_align_v2(ub_in,    hidden + (int64_t)vid * kH, 0, 1, kH * 2, 0, 0, false, 0, 0, 0);
+    copy_gm_to_ubuf_align_v2(ub_delta, delta  + (int64_t)vid * kH, 0, 1, kH * 4, 0, 0, false, 0, 0, 0);
+    copy_gm_to_ubuf_align_v2(ub_w,     norm_w,                     0, 1, kH * 4, 0, 0, false, 0, 0, 0);
+    pipe_barrier(PIPE_ALL);
+    vf_bf16_to_f32(ub_in, ub_h, kH);
+    pipe_barrier(PIPE_ALL);
+    vf_residual_add_n(ub_h, ub_delta, ub_in, kH);
+    pipe_barrier(PIPE_ALL);
+    vf_sumsq_n(ub_h, ub_sq, kH);
+    pipe_barrier(PIPE_ALL);
+    float rstd = fast_rsqrt(ub_sq[0] * (1.0f / (float)kH) + kRmsEps);
+    vf_rmsnorm_apply_n(ub_h, ub_w, ub_out, rstd, kH);
+    pipe_barrier(PIPE_ALL);
+    copy_ubuf_to_gm_align_v2(hidden + (int64_t)vid * kH, ub_in,  0, 1, kH * 2, 0, 0, 0);
+    copy_ubuf_to_gm_align_v2(x_norm + (int64_t)vid * kH, ub_out, 0, 1, kH * 2, 0, 0, 0);
+}
+#endif
+
+// =============================================================================
+// Persistent OMOK 40-Layer Thinker Decode Entry: <<<28, nullptr, stream>>>
+// =============================================================================
+extern "C" __global__ [aicore] __mix__(1, 2) void omok_thinker_40l_kernel(
+    __gm__ LayerDesc*  descs,           // [40]
+    __gm__ float*      final_norm_w,    // [2048] FP32 (1+w)
+    __gm__ float*      cos_table,       // [max_seq, 64] FP32 (partial RoPE dim=64!)
+    __gm__ float*      sin_table,       // [max_seq, 64] FP32
+    // GDN States (30 layers):
+    //   conv_states: [30, B_max, 4, 8192] FP32 (tap-major so [128] is contiguous!)
+    //   rec_states:  [30, B_max, 32, 128, 128] FP32
+    __gm__ float*      conv_states,
+    __gm__ float*      rec_states,
+    // Full-Attn KV Cache (10 layers): [10, B_max, 2, max_seq, 256] BF16
+    __gm__ bfloat16_t* K_cache,
+    __gm__ bfloat16_t* V_cache,
+    // L2-Hot Scratch Workspaces (~7 MB total)
+    __gm__ bfloat16_t* ws_hidden,       // [32, 2048]
+    __gm__ bfloat16_t* ws_xnorm,        // [32, 2048]
+    __gm__ float*      ws_proj_in,      // [32, 12352]
+    __gm__ bfloat16_t* ws_attn_out,     // [32, 4096]
+    __gm__ float*      ws_delta,        // [32, 2048]
+    __gm__ float*      ws_router,       // [32, 320]
+    __gm__ int32_t*    ws_num_active,   // [16]
+    __gm__ int32_t*    ws_active_eids,  // [256]
+    __gm__ int32_t*    ws_exp_offsets,  // [256]
+    __gm__ int32_t*    ws_exp_counts,   // [256]
+    __gm__ int32_t*    ws_tok_slots,    // [32, 8]
+    __gm__ float*      ws_tok_weights,  // [32, 8]
+    __gm__ bfloat16_t* ws_moe_in,       // [256, 2048]
+    __gm__ float*      ws_moe_gu,       // [256, 1024]
+    __gm__ bfloat16_t* ws_moe_mid,      // [256, 512]
+    __gm__ float*      ws_moe_down,     // [256, 2048]
+    __gm__ float*      ws_sh_gu,        // [32, 1024]
+    __gm__ bfloat16_t* ws_sh_mid,       // [32, 512]
+    __gm__ float*      ws_sh_down,      // [32, 2048]
+    int32_t B,
+    int32_t M_pad,
+    int32_t B_max,
+    int32_t max_seq,
+    int32_t cur_pos,
+    int32_t num_layers)
+{
+    const int seq_len = cur_pos + 1;
+    const int64_t conv_layer_stride = (int64_t)B_max * 4 * 8192;
+    const int64_t rec_layer_stride  = (int64_t)B_max * 32 * 128 * 128;
+    const int64_t kv_layer_stride   = (int64_t)B_max * 2 * max_seq * 256;
+
+#if defined(__DAV_VEC__)
+    const int aic_id = (int)get_block_idx();
+    const int sub    = (int)get_subblockid();
+    const int vid    = aic_id * 2 + sub;
+
+    // Initial Layer-0 Input RMSNorm
+    aiv_rmsnorm_2048(ws_hidden, (__gm__ float*)descs[0].norm_in, ws_xnorm, B, vid);
+    handoff_v2c_aiv(sub);
+
+    for (int layer = 0; layer < num_layers; ++layer) {
+        const int is_fa  = descs[layer].is_full_attn;
+        const int sub_id = descs[layer].sub_idx;
+
+        // Wait for Cube C1 (W_in: GDN 12352 or Full-Attn 9216)
+        handoff_c2v_aiv(sub);
+
+        if (!is_fa) {
+            // =================================================================
+            // GDN VECTOR PHASE (56 AIVs):
+            //   Step A: Conv1d + SiLU on 8192 channels (split into 64 chunks of 128)
+            //           across B*64 tasks -> update conv_state in place & store
+            //           conv'd qkv back into ws_proj_in[b, 0..8191]!
+            // =================================================================
+            __gm__ float* conv_w_gm = (__gm__ float*)descs[layer].conv_w; // [4, 8192] tap-major!
+            __gm__ float* cstate_l  = conv_states + (int64_t)sub_id * conv_layer_stride;
+            {
+                __ubuf__ float* ub_c0  = (__ubuf__ float*)get_imm(0);     // 512 B
+                __ubuf__ float* ub_c1  = (__ubuf__ float*)get_imm(512);
+                __ubuf__ float* ub_c2  = (__ubuf__ float*)get_imm(1024);
+                __ubuf__ float* ub_c3  = (__ubuf__ float*)get_imm(1536);
+                __ubuf__ float* ub_w0  = (__ubuf__ float*)get_imm(2048);
+                __ubuf__ float* ub_w1  = (__ubuf__ float*)get_imm(2560);
+                __ubuf__ float* ub_w2  = (__ubuf__ float*)get_imm(3072);
+                __ubuf__ float* ub_w3  = (__ubuf__ float*)get_imm(3584);
+                __ubuf__ float* ub_dst = (__ubuf__ float*)get_imm(4096);
+
+                const int total_c = B * 64; // 8192 / 128 = 64
+                for (int task = vid; task < total_c; task += 56) {
+                    int b   = task >> 6;
+                    int ch0 = (task & 63) << 7;
+                    __gm__ float* cs_b = cstate_l + (int64_t)b * 4 * 8192;
+                    // conv_states holds [tap0, tap1, tap2, tap3] (oldest..newest-1); shift left and put new into tap3!
+                    // Wait: HuggingFace conv_state stores last 4 inputs [t-3, t-2, t-1, t]; so shift [1,2,3] -> [0,1,2], new -> [3]!
+                    copy_gm_to_ubuf_align_v2(ub_c0, cs_b + 1 * 8192 + ch0, 0, 1, 512, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_c1, cs_b + 2 * 8192 + ch0, 0, 1, 512, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_c2, cs_b + 3 * 8192 + ch0, 0, 1, 512, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_c3, ws_proj_in + (int64_t)b * kGdnInN + ch0, 0, 1, 512, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_w0, conv_w_gm + 0 * 8192 + ch0, 0, 1, 512, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_w1, conv_w_gm + 1 * 8192 + ch0, 0, 1, 512, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_w2, conv_w_gm + 2 * 8192 + ch0, 0, 1, 512, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_w3, conv_w_gm + 3 * 8192 + ch0, 0, 1, 512, 0, 0, false, 0, 0, 0);
+                    pipe_barrier(PIPE_ALL);
+
+                    vf_conv4_silu_128(ub_c0, ub_c1, ub_c2, ub_c3, ub_w0, ub_w1, ub_w2, ub_w3, ub_dst);
+                    pipe_barrier(PIPE_ALL);
+
+                    // Write updated conv_state [c0, c1, c2, c3] and conv'd output into ws_proj_in
+                    copy_ubuf_to_gm_align_v2(cs_b + 0 * 8192 + ch0, ub_c0, 0, 1, 512, 0, 0, 0);
+                    copy_ubuf_to_gm_align_v2(cs_b + 1 * 8192 + ch0, ub_c1, 0, 1, 512, 0, 0, 0);
+                    copy_ubuf_to_gm_align_v2(cs_b + 2 * 8192 + ch0, ub_c2, 0, 1, 512, 0, 0, 0);
+                    copy_ubuf_to_gm_align_v2(cs_b + 3 * 8192 + ch0, ub_c3, 0, 1, 512, 0, 0, 0);
+                    copy_ubuf_to_gm_align_v2(ws_proj_in + (int64_t)b * kGdnInN + ch0, ub_dst, 0, 1, 512, 0, 0, 0);
+                }
+            }
+            // Sync all 56 AIVs so all q/k/v channels are ready before GDN recurrence!
+            pipe_barrier(PIPE_ALL);
+            sync_all_aiv(4);
+
+            // Step B: UB-Resident 128x128 Gated Delta Rule + Gated RMSNorm across B*32 heads!
+            {
+                __ubuf__ float*      ub_S      = (__ubuf__ float*)get_imm(0);     // 65536 B (128*128*4)
+                __ubuf__ float*      ub_q      = (__ubuf__ float*)get_imm(65536); // 512 B
+                __ubuf__ float*      ub_k      = (__ubuf__ float*)get_imm(66048); // 512 B
+                __ubuf__ float*      ub_v      = (__ubuf__ float*)get_imm(66560); // 512 B
+                __ubuf__ float*      ub_z      = (__ubuf__ float*)get_imm(67072); // 512 B
+                __ubuf__ float*      ub_kvmem  = (__ubuf__ float*)get_imm(67584); // 512 B
+                __ubuf__ float*      ub_out    = (__ubuf__ float*)get_imm(68096); // 512 B
+                __ubuf__ float*      ub_nw     = (__ubuf__ float*)get_imm(68608); // 512 B
+                __ubuf__ float*      ub_sq     = (__ubuf__ float*)get_imm(69120); // 256 B
+                __ubuf__ float*      ub_A      = (__ubuf__ float*)get_imm(69376); // 128 B
+                __ubuf__ float*      ub_dt     = (__ubuf__ float*)get_imm(69504); // 128 B
+                __ubuf__ float*      ub_ab     = (__ubuf__ float*)get_imm(69632); // 256 B
+                __ubuf__ bfloat16_t* ub_outb   = (__ubuf__ bfloat16_t*)get_imm(69888); // 256 B
+
+                copy_gm_to_ubuf_align_v2(ub_nw, (__gm__ float*)descs[layer].gdn_norm_w, 0, 1, 512, 0, 0, false, 0, 0, 0);
+                copy_gm_to_ubuf_align_v2(ub_A,  (__gm__ float*)descs[layer].A_neg_exp,  0, 1, 128, 0, 0, false, 0, 0, 0);
+                copy_gm_to_ubuf_align_v2(ub_dt, (__gm__ float*)descs[layer].dt_bias,    0, 1, 128, 0, 0, false, 0, 0, 0);
+                pipe_barrier(PIPE_ALL);
+
+                __gm__ float* rec_l = rec_states + (int64_t)sub_id * rec_layer_stride;
+                const int total_h = B * 32;
+                for (int task = vid; task < total_h; task += 56) {
+                    int b  = task >> 5;
+                    int hv = task & 31;
+                    int hk = hv >> 1; // GQA repeat_interleave(2): 16 K/Q heads -> 32 V heads!
+                    __gm__ float* row = ws_proj_in + (int64_t)b * kGdnInN;
+                    __gm__ float* S_gm = rec_l + ((int64_t)b * 32 + hv) * 128 * 128;
+
+                    copy_gm_to_ubuf_align_v2(ub_S,  S_gm,                      0, 1, 65536, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_q,  row + hk * 128,            0, 1, 512,   0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_k,  row + 2048 + hk * 128,     0, 1, 512,   0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_v,  row + 4096 + hv * 128,     0, 1, 512,   0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_z,  row + 8192 + hv * 128,     0, 1, 512,   0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_ab, row + 12288,               0, 1, 256,   0, 0, false, 0, 0, 0);
+                    pipe_barrier(PIPE_ALL);
+
+                    // L2-norm q (* 1/sqrt(128)) and L2-norm k
+                    vf_sumsq_n(ub_q, ub_sq, 128);
+                    pipe_barrier(PIPE_ALL);
+                    float q_sc = fast_rsqrt(ub_sq[0] + kL2Eps) * kGdnQScale;
+                    vf_scale_128(ub_q, q_sc);
+
+                    vf_sumsq_n(ub_k, ub_sq, 128);
+                    pipe_barrier(PIPE_ALL);
+                    float k_sc = fast_rsqrt(ub_sq[0] + kL2Eps);
+                    vf_scale_128(ub_k, k_sc);
+                    pipe_barrier(PIPE_ALL);
+
+                    float a_val = ub_ab[hv];
+                    float b_val = ub_ab[32 + hv];
+                    float g_val = ub_A[hv] * fast_softplus(a_val + ub_dt[hv]);
+                    float decay = fast_expf(g_val);
+                    float beta  = fast_sigmoid(b_val);
+
+                    // 2-Pass UB-Resident 128x128 Gated Delta Rule!
+                    vf_gdn_state_pass1(ub_S, ub_k, decay, ub_kvmem);
+                    pipe_barrier(PIPE_ALL);
+                    vf_gdn_state_pass2(ub_S, ub_k, ub_q, ub_v, ub_kvmem, beta, ub_out);
+                    pipe_barrier(PIPE_ALL);
+
+                    // Store updated S[128, 128] back to GM
+                    copy_ubuf_to_gm_align_v2(S_gm, ub_S, 0, 1, 65536, 0, 0, 0);
+
+                    // Gated RMSNorm -> BF16
+                    vf_sumsq_n(ub_out, ub_sq, 128);
+                    pipe_barrier(PIPE_ALL);
+                    float rstd = fast_rsqrt(ub_sq[0] * (1.0f / 128.0f) + kRmsEps);
+                    vf_gdn_gated_rmsnorm_128(ub_out, ub_z, ub_nw, rstd, ub_outb);
+                    pipe_barrier(PIPE_ALL);
+                    copy_ubuf_to_gm_align_v2(ws_attn_out + (int64_t)b * kAttnDim + hv * 128, ub_outb, 0, 1, 256, 0, 0, 0);
+                }
+            }
+        } else {
+            // =================================================================
+            // FULL-ATTENTION VECTOR PHASE (10 layers, 16Q / 2KV, D=256):
+            //   Step A: K-norm + Partial RoPE(64) + KV Cache Append across B*2 KV heads
+            //   Step B: Q-norm + Partial RoPE(64) + Flash-Decode + Sigmoid Gate across B*16 Q heads
+            // =================================================================
+            __gm__ bfloat16_t* K_l = K_cache + (int64_t)sub_id * kv_layer_stride;
+            __gm__ bfloat16_t* V_l = V_cache + (int64_t)sub_id * kv_layer_stride;
+            __ubuf__ float* ub_cos = (__ubuf__ float*)get_imm(0);     // 256 B (64 floats)
+            __ubuf__ float* ub_sin = (__ubuf__ float*)get_imm(256);   // 256 B
+            __ubuf__ float* ub_knw = (__ubuf__ float*)get_imm(512);   // 1024 B (256 floats)
+            __ubuf__ float* ub_qnw = (__ubuf__ float*)get_imm(1536);  // 1024 B
+            copy_gm_to_ubuf_align_v2(ub_cos, cos_table + (int64_t)cur_pos * 64, 0, 1, 256,  0, 0, false, 0, 0, 0);
+            copy_gm_to_ubuf_align_v2(ub_sin, sin_table + (int64_t)cur_pos * 64, 0, 1, 256,  0, 0, false, 0, 0, 0);
+            copy_gm_to_ubuf_align_v2(ub_knw, (__gm__ float*)descs[layer].k_norm_w, 0, 1, 1024, 0, 0, false, 0, 0, 0);
+            copy_gm_to_ubuf_align_v2(ub_qnw, (__gm__ float*)descs[layer].q_norm_w, 0, 1, 1024, 0, 0, false, 0, 0, 0);
+            pipe_barrier(PIPE_ALL);
+
+            // Step A: Update KV Cache for all B*2 KV heads
+            {
+                __ubuf__ float*      ub_k  = (__ubuf__ float*)get_imm(4096);      // 1024 B
+                __ubuf__ float*      ub_v  = (__ubuf__ float*)get_imm(5120);      // 1024 B
+                __ubuf__ float*      ub_sq = (__ubuf__ float*)get_imm(6144);      // 256 B
+                __ubuf__ bfloat16_t* ub_kb = (__ubuf__ bfloat16_t*)get_imm(6400); // 512 B
+                __ubuf__ bfloat16_t* ub_vb = (__ubuf__ bfloat16_t*)get_imm(6912); // 512 B
+
+                int total_kv = B * 2;
+                for (int task = vid; task < total_kv; task += 56) {
+                    int b   = task >> 1;
+                    int hkv = task & 1;
+                    __gm__ float* row = ws_proj_in + (int64_t)b * kFaInN;
+                    copy_gm_to_ubuf_align_v2(ub_k, row + 8192 + hkv * 256, 0, 1, 1024, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_v, row + 8704 + hkv * 256, 0, 1, 1024, 0, 0, false, 0, 0, 0);
+                    pipe_barrier(PIPE_ALL);
+
+                    vf_sumsq_n(ub_k, ub_sq, 256);
+                    pipe_barrier(PIPE_ALL);
+                    float rstd = fast_rsqrt(ub_sq[0] * (1.0f / 256.0f) + kRmsEps);
+                    vf_rmsnorm_apply_f32_n(ub_k, ub_knw, rstd, 256);
+                    pipe_barrier(PIPE_ALL);
+
+                    // Partial RoPE on first 64 dims (0..31 paired with 32..63)
+                    for (int d = 0; d < 32; ++d) {
+                        float k0 = ub_k[d], k1 = ub_k[d + 32];
+                        ub_k[d]      = k0 * ub_cos[d]      - k1 * ub_sin[d];
+                        ub_k[d + 32] = k1 * ub_cos[d + 32] + k0 * ub_sin[d + 32];
+                    }
+                    pipe_barrier(PIPE_ALL);
+                    vf_f32_to_bf16(ub_k, ub_kb, 256);
+                    vf_f32_to_bf16(ub_v, ub_vb, 256);
+                    pipe_barrier(PIPE_ALL);
+                    int64_t off = (((int64_t)b * 2 + hkv) * max_seq + cur_pos) * 256;
+                    copy_ubuf_to_gm_align_v2(K_l + off, ub_kb, 0, 1, 512, 0, 0, 0);
+                    copy_ubuf_to_gm_align_v2(V_l + off, ub_vb, 0, 1, 512, 0, 0, 0);
+                }
+            }
+            pipe_barrier(PIPE_ALL);
+            sync_all_aiv(4);
+
+            // Step B: Q-norm + Partial RoPE + GQA Flash-Decode + Sigmoid Gate across B*16 Q heads
+            {
+                constexpr int kChunk = 64;
+                __ubuf__ float*      ub_q      = (__ubuf__ float*)get_imm(4096);       // 1024 B
+                __ubuf__ float*      ub_gate   = (__ubuf__ float*)get_imm(5120);       // 1024 B
+                __ubuf__ float*      ub_acc    = (__ubuf__ float*)get_imm(6144);       // 1024 B
+                __ubuf__ float*      ub_sq     = (__ubuf__ float*)get_imm(7168);       // 256 B
+                __ubuf__ float*      ub_sc     = (__ubuf__ float*)get_imm(7424);       // 256 B
+                __ubuf__ float*      ub_w      = (__ubuf__ float*)get_imm(7680);       // 256 B
+                __ubuf__ float*      ub_stats  = (__ubuf__ float*)get_imm(7936);       // 256 B
+                __ubuf__ bfloat16_t* ub_outb   = (__ubuf__ bfloat16_t*)get_imm(8192);  // 512 B
+                __ubuf__ bfloat16_t* ub_kchunk = (__ubuf__ bfloat16_t*)get_imm(12288); // 32768 B (64*256*2)
+                __ubuf__ bfloat16_t* ub_vchunk = (__ubuf__ bfloat16_t*)get_imm(45056); // 32768 B
+
+                int total_q = B * 16;
+                for (int task = vid; task < total_q; task += 56) {
+                    int b   = task >> 4;
+                    int hq  = task & 15;
+                    int hkv = hq >> 3; // 16Q / 2KV = 8 Q heads per KV head!
+                    __gm__ float* row = ws_proj_in + (int64_t)b * kFaInN;
+                    // q_proj layout: [16 heads, (256 q, 256 gate)]!
+                    copy_gm_to_ubuf_align_v2(ub_q,    row + hq * 512,       0, 1, 1024, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_gate, row + hq * 512 + 256, 0, 1, 1024, 0, 0, false, 0, 0, 0);
+                    pipe_barrier(PIPE_ALL);
+
+                    vf_sumsq_n(ub_q, ub_sq, 256);
+                    pipe_barrier(PIPE_ALL);
+                    float rstd = fast_rsqrt(ub_sq[0] * (1.0f / 256.0f) + kRmsEps);
+                    vf_rmsnorm_apply_f32_n(ub_q, ub_qnw, rstd, 256);
+                    pipe_barrier(PIPE_ALL);
+
+                    for (int d = 0; d < 32; ++d) {
+                        float q0 = ub_q[d], q1 = ub_q[d + 32];
+                        ub_q[d]      = (q0 * ub_cos[d]      - q1 * ub_sin[d])      * kFaScale;
+                        ub_q[d + 32] = (q1 * ub_cos[d + 32] + q0 * ub_sin[d + 32]) * kFaScale;
+                    }
+                    for (int d = 64; d < 256; ++d) ub_q[d] *= kFaScale;
+                    for (int d = 0; d < 256; ++d) ub_acc[d] = 0.0f;
+                    pipe_barrier(PIPE_ALL);
+
+                    __gm__ bfloat16_t* kh_base = K_l + ((int64_t)b * 2 + hkv) * max_seq * 256;
+                    __gm__ bfloat16_t* vh_base = V_l + ((int64_t)b * 2 + hkv) * max_seq * 256;
+
+                    float m_max = -1e30f;
+                    float l_sum = 0.0f;
+                    for (int t0 = 0; t0 < seq_len; t0 += kChunk) {
+                        int T = (t0 + kChunk <= seq_len) ? kChunk : (seq_len - t0);
+                        copy_gm_to_ubuf_align_v2(ub_kchunk, kh_base + (int64_t)t0 * 256, 0, 1, T * 512, 0, 0, false, 0, 0, 0);
+                        copy_gm_to_ubuf_align_v2(ub_vchunk, vh_base + (int64_t)t0 * 256, 0, 1, T * 512, 0, 0, false, 0, 0, 0);
+                        pipe_barrier(PIPE_ALL);
+
+                        vf_qk_scores_d256(ub_q, ub_kchunk, ub_sc, T);
+                        pipe_barrier(PIPE_ALL);
+                        for (int t = T; t < 64; ++t) ub_sc[t] = -1e30f;
+                        pipe_barrier(PIPE_ALL);
+
+                        vf_chunk_softmax_64(ub_sc, m_max, ub_w, ub_stats);
+                        pipe_barrier(PIPE_ALL);
+
+                        float c_max = ub_stats[0];
+                        float c_sum = ub_stats[1];
+                        float alpha = (t0 == 0) ? 0.0f : fast_expf(m_max - c_max);
+                        l_sum = l_sum * alpha + c_sum;
+                        m_max = c_max;
+
+                        vf_pv_chunk_d256(ub_acc, alpha, ub_w, ub_vchunk, T);
+                        pipe_barrier(PIPE_ALL);
+                    }
+                    vf_fa_gate_out_256(ub_acc, ub_gate, 1.0f / l_sum, ub_outb);
+                    pipe_barrier(PIPE_ALL);
+                    copy_ubuf_to_gm_align_v2(ws_attn_out + (int64_t)b * kAttnDim + hq * 256, ub_outb, 0, 1, 512, 0, 0, 0);
+                }
+            }
+        }
+        handoff_v2c_aiv(sub);
+
+        // Wait for Cube C2 (W_out: 2048x4096 -> ws_delta)
+        handoff_c2v_aiv(sub);
+
+        // --- V3: Fused Residual-Add + Post-Attn RMSNorm -> ws_xnorm ---
+        aiv_residual_rmsnorm_2048(ws_hidden, ws_delta, (__gm__ float*)descs[layer].norm_post, ws_xnorm, B, vid);
+        handoff_v2c_aiv(sub);
+
+        // Wait for Cube C3 (Router + Shared Gate GEMM: 320x2048 -> ws_router)
+        handoff_c2v_aiv(sub);
+
+        // --- V4: Router Softmax + TopK-8 + Compact Active-Expert Table + Token Gather ---
+        // AIV 0 builds exact active expert routing table in UB (~2 us for B <= 32!),
+        // then ALL 56 AIVs gather ws_xnorm into ws_moe_in in parallel!
+        if (vid == 0) {
+            __ubuf__ float*   ub_r    = (__ubuf__ float*)get_imm(0);     // 1024 B (256 floats)
+            __ubuf__ int32_t* ub_cnt  = (__ubuf__ int32_t*)get_imm(2048);// 1024 B (256 ints)
+            __ubuf__ int32_t* ub_off  = (__ubuf__ int32_t*)get_imm(3072);// 1024 B
+            __ubuf__ int32_t* ub_cur  = (__ubuf__ int32_t*)get_imm(4096);// 1024 B
+            __ubuf__ int32_t* ub_eids = (__ubuf__ int32_t*)get_imm(5120);// 1024 B (B*8 selected)
+            __ubuf__ float*   ub_wts  = (__ubuf__ float*)get_imm(6144);  // 1024 B (B*8 weights)
+            __ubuf__ int32_t* ub_aeid = (__ubuf__ int32_t*)get_imm(7168);// 1024 B (active_eids)
+            __ubuf__ int32_t* ub_acnt = (__ubuf__ int32_t*)get_imm(8192);// 1024 B (exp_counts)
+            __ubuf__ int32_t* ub_aoff = (__ubuf__ int32_t*)get_imm(9216);// 1024 B (exp_offsets)
+            __ubuf__ int32_t* ub_slot = (__ubuf__ int32_t*)get_imm(10240);// 1024 B (tok_slots)
+
+            for (int e = 0; e < kNumExp; ++e) ub_cnt[e] = 0;
+
+            for (int b = 0; b < B; ++b) {
+                copy_gm_to_ubuf_align_v2(ub_r, ws_router + (int64_t)b * kRouterN, 0, 1, kNumExp * 4, 0, 0, false, 0, 0, 0);
+                pipe_barrier(PIPE_ALL);
+                // Softmax over 256 logits
+                float mx = -1e30f;
+                for (int e = 0; e < kNumExp; ++e) if (ub_r[e] > mx) mx = ub_r[e];
+                float esum = 0.0f;
+                for (int e = 0; e < kNumExp; ++e) {
+                    float p = fast_expf(ub_r[e] - mx);
+                    ub_r[e] = p;
+                    esum += p;
+                }
+                float inv_s = 1.0f / esum;
+                for (int e = 0; e < kNumExp; ++e) ub_r[e] *= inv_s;
+
+                // Top-8 selection + renormalize
+                float top_sum = 0.0f;
+                for (int k = 0; k < kTopK; ++k) {
+                    float bv = -1.0f;
+                    int bi = 0;
+                    for (int e = 0; e < kNumExp; ++e) {
+                        if (ub_r[e] > bv) { bv = ub_r[e]; bi = e; }
+                    }
+                    ub_r[bi] = -2.0f;
+                    ub_eids[b * kTopK + k] = bi;
+                    ub_wts[b * kTopK + k]  = bv;
+                    ub_cnt[bi] += 1;
+                    top_sum += bv;
+                }
+                float inv_top = 1.0f / top_sum;
+                for (int k = 0; k < kTopK; ++k) ub_wts[b * kTopK + k] *= inv_top;
+            }
+
+            int E_act = 0;
+            int running_off = 0;
+            for (int e = 0; e < kNumExp; ++e) {
+                if (ub_cnt[e] > 0) {
+                    ub_aeid[E_act] = e;
+                    ub_acnt[E_act] = ub_cnt[e];
+                    ub_aoff[E_act] = running_off;
+                    ub_off[e]      = running_off;
+                    ub_cur[e]      = 0;
+                    running_off   += ub_cnt[e];
+                    E_act++;
+                }
+            }
+
+            for (int b = 0; b < B; ++b) {
+                for (int k = 0; k < kTopK; ++k) {
+                    int eid = ub_eids[b * kTopK + k];
+                    int slot = ub_off[eid] + ub_cur[eid];
+                    ub_cur[eid] += 1;
+                    ub_slot[b * kTopK + k] = slot;
+                }
+            }
+
+            ws_num_active[0] = E_act;
+            pipe_barrier(PIPE_ALL);
+            copy_ubuf_to_gm_align_v2(ws_active_eids, ub_aeid, 0, 1, 1024, 0, 0, 0);
+            copy_ubuf_to_gm_align_v2(ws_exp_counts,  ub_acnt, 0, 1, 1024, 0, 0, 0);
+            copy_ubuf_to_gm_align_v2(ws_exp_offsets, ub_aoff, 0, 1, 1024, 0, 0, 0);
+            copy_ubuf_to_gm_align_v2(ws_tok_slots,   ub_slot, 0, 1, 1024, 0, 0, 0);
+            copy_ubuf_to_gm_align_v2(ws_tok_weights, ub_wts,  0, 1, 1024, 0, 0, 0);
+        }
+        pipe_barrier(PIPE_ALL);
+        sync_all_aiv(4);
+
+        // Parallel Token Gather: all 56 AIVs copy ws_xnorm[b] -> ws_moe_in[slot]
+        {
+            __ubuf__ bfloat16_t* ub_x = (__ubuf__ bfloat16_t*)get_imm(0); // 4096 B
+            int total_slots = B * kTopK;
+            for (int task = vid; task < total_slots; task += 56) {
+                int b    = task / kTopK;
+                int slot = ws_tok_slots[task];
+                copy_gm_to_ubuf_align_v2(ub_x, ws_xnorm + (int64_t)b * kH, 0, 1, kH * 2, 0, 0, false, 0, 0, 0);
+                pipe_barrier(PIPE_ALL);
+                copy_ubuf_to_gm_align_v2(ws_moe_in + (int64_t)slot * kH, ub_x, 0, 1, kH * 2, 0, 0, 0);
+            }
+        }
+        handoff_v2c_aiv(sub);
+
+        // Wait for Cube C4 (Dynamic Batched MoE Gate+Up + Shared Expert Gate+Up!)
+        handoff_c2v_aiv(sub);
+
+        // --- V5: Fused SwiGLU for ALL MoE slots (B*8) + Shared Expert (B) ---
+        {
+            __ubuf__ float*      ub_g   = (__ubuf__ float*)get_imm(0);     // 2048 B (512 floats)
+            __ubuf__ float*      ub_u   = (__ubuf__ float*)get_imm(2048);  // 2048 B
+            __ubuf__ bfloat16_t* ub_mid = (__ubuf__ bfloat16_t*)get_imm(4096); // 1024 B
+            int total_moe = B * kTopK;
+            int total_all = total_moe + B;
+            for (int task = vid; task < total_all; task += 56) {
+                if (task < total_moe) {
+                    __gm__ float* row = ws_moe_gu + (int64_t)task * kMoeGU;
+                    copy_gm_to_ubuf_align_v2(ub_g, row,         0, 1, kMoeI * 4, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_u, row + kMoeI, 0, 1, kMoeI * 4, 0, 0, false, 0, 0, 0);
+                    pipe_barrier(PIPE_ALL);
+                    vf_swiglu(ub_g, ub_u, ub_mid, kMoeI);
+                    pipe_barrier(PIPE_ALL);
+                    copy_ubuf_to_gm_align_v2(ws_moe_mid + (int64_t)task * kMoeI, ub_mid, 0, 1, kMoeI * 2, 0, 0, 0);
+                } else {
+                    int b = task - total_moe;
+                    __gm__ float* row = ws_sh_gu + (int64_t)b * kMoeGU;
+                    copy_gm_to_ubuf_align_v2(ub_g, row,         0, 1, kMoeI * 4, 0, 0, false, 0, 0, 0);
+                    copy_gm_to_ubuf_align_v2(ub_u, row + kMoeI, 0, 1, kMoeI * 4, 0, 0, false, 0, 0, 0);
+                    pipe_barrier(PIPE_ALL);
+                    vf_swiglu(ub_g, ub_u, ub_mid, kMoeI);
+                    pipe_barrier(PIPE_ALL);
+                    copy_ubuf_to_gm_align_v2(ws_sh_mid + (int64_t)b * kMoeI, ub_mid, 0, 1, kMoeI * 2, 0, 0, 0);
+                }
+            }
+        }
+        handoff_v2c_aiv(sub);
+
+        // Wait for Cube C5 (Dynamic Batched MoE Down + Shared Expert Down!)
+        handoff_c2v_aiv(sub);
+
+        // --- V6: Fused MoE Weighted Combine + Shared Expert Gate + Residual + Next Layer RMSNorm! ---
+        if (vid < B) {
+            __ubuf__ bfloat16_t* ub_in  = (__ubuf__ bfloat16_t*)get_imm(0);     // 4096 B
+            __ubuf__ float*      ub_h   = (__ubuf__ float*)get_imm(4096);       // 8192 B
+            __ubuf__ float*      ub_tmp = (__ubuf__ float*)get_imm(12288);      // 8192 B
+            __ubuf__ float*      ub_w   = (__ubuf__ float*)get_imm(20480);      // 8192 B
+            __ubuf__ float*      ub_sq  = (__ubuf__ float*)get_imm(28672);      // 256 B
+            __ubuf__ bfloat16_t* ub_out = (__ubuf__ bfloat16_t*)get_imm(32768); // 4096 B
+
+            // Load residual hidden[b] -> FP32 ub_h
+            copy_gm_to_ubuf_align_v2(ub_in, ws_hidden + (int64_t)vid * kH, 0, 1, kH * 2, 0, 0, false, 0, 0, 0);
+            pipe_barrier(PIPE_ALL);
+            vf_bf16_to_f32(ub_in, ub_h, kH);
+            pipe_barrier(PIPE_ALL);
+
+            // Accumulate 8 routed experts: ub_h += w_k * ws_moe_down[slot_k]
+            for (int k = 0; k < kTopK; ++k) {
+                int slot = ws_tok_slots[vid * kTopK + k];
+                float wk = ws_tok_weights[vid * kTopK + k];
+                copy_gm_to_ubuf_align_v2(ub_tmp, ws_moe_down + (int64_t)slot * kH, 0, 1, kH * 4, 0, 0, false, 0, 0, 0);
+                pipe_barrier(PIPE_ALL);
+                vf_weighted_accum_2048(ub_h, ub_tmp, wk);
+                pipe_barrier(PIPE_ALL);
+            }
+
+            // Accumulate gated shared expert: ub_h += sigmoid(ws_router[b, 256]) * ws_sh_down[b]
+            float sh_g = fast_sigmoid(ws_router[(int64_t)vid * kRouterN + 256]);
+            copy_gm_to_ubuf_align_v2(ub_tmp, ws_sh_down + (int64_t)vid * kH, 0, 1, kH * 4, 0, 0, false, 0, 0, 0);
+            pipe_barrier(PIPE_ALL);
+            vf_weighted_accum_2048(ub_h, ub_tmp, sh_g);
+            pipe_barrier(PIPE_ALL);
+
+            // Store updated hidden[b] BF16
+            vf_f32_to_bf16(ub_h, ub_in, kH);
+            pipe_barrier(PIPE_ALL);
+            copy_ubuf_to_gm_align_v2(ws_hidden + (int64_t)vid * kH, ub_in, 0, 1, kH * 2, 0, 0, 0);
+
+            // Apply next-layer input RMSNorm (or final_norm_w on last layer!)
+            __gm__ float* next_nw = (layer + 1 < num_layers)
+                ? (__gm__ float*)descs[layer + 1].norm_in
+                : final_norm_w;
+            copy_gm_to_ubuf_align_v2(ub_w, next_nw, 0, 1, kH * 4, 0, 0, false, 0, 0, 0);
+            pipe_barrier(PIPE_ALL);
+            vf_sumsq_n(ub_h, ub_sq, kH);
+            pipe_barrier(PIPE_ALL);
+            float rstd = fast_rsqrt(ub_sq[0] * (1.0f / (float)kH) + kRmsEps);
+            vf_rmsnorm_apply_n(ub_h, ub_w, ub_out, rstd, kH);
+            pipe_barrier(PIPE_ALL);
+            copy_ubuf_to_gm_align_v2(ws_xnorm + (int64_t)vid * kH, ub_out, 0, 1, kH * 2, 0, 0, 0);
+        }
+        if (layer + 1 < num_layers) {
+            handoff_v2c_aiv(sub);
+        }
+    }
+
+#elif defined(__DAV_CUBE__)
+    const int bid = (int)get_block_idx();
+
+    // Wait for Vector Layer-0 RMSNorm
+    handoff_v2c_aic();
+
+    for (int layer = 0; layer < num_layers; ++layer) {
+        const int is_fa = descs[layer].is_full_attn;
+        const int in_N  = is_fa ? kFaInN : kGdnInN;
+
+        // C1: Fused Input Projection (GDN 12352x2048 or Full-Attn 9216x2048)
+        cube_gemm_dense_pipe<64>(ws_xnorm, (__gm__ bfloat16_t*)descs[layer].W_in, ws_proj_in, B, M_pad, kH, in_N, bid);
+        handoff_c2v_aic();
+
+        // Wait for Vector GDN / Full-Attn
+        handoff_v2c_aic();
+
+        // C2: Output Projection (2048x4096)
+        cube_gemm_dense_pipe<64>(ws_attn_out, (__gm__ bfloat16_t*)descs[layer].W_out, ws_delta, B, M_pad, kAttnDim, kH, bid);
+        handoff_c2v_aic();
+
+        // Wait for Vector Residual + Post-Attn RMSNorm
+        handoff_v2c_aic();
+
+        // C3: Fused Router + Shared Gate GEMM (320x2048)
+        cube_gemm_dense_pipe<64>(ws_xnorm, (__gm__ bfloat16_t*)descs[layer].W_router, ws_router, B, M_pad, kH, kRouterN, bid);
+        handoff_c2v_aic();
+
+        // Wait for Vector Router TopK-8 + Token Gather
+        handoff_v2c_aic();
+
+        // C4: Dynamic Batched Active-Expert + Shared-Expert Gate+Up GEMMs!
+        cube_moe_gu_all(ws_moe_in, ws_xnorm,
+            (__gm__ bfloat16_t*)descs[layer].W_exp_gu, (__gm__ bfloat16_t*)descs[layer].W_sh_gu,
+            ws_moe_gu, ws_sh_gu,
+            ws_num_active, ws_active_eids, ws_exp_offsets, ws_exp_counts, B, bid);
+        handoff_c2v_aic();
+
+        // Wait for Vector SwiGLU
+        handoff_v2c_aic();
+
+        // C5: Dynamic Batched Active-Expert + Shared-Expert Down GEMMs!
+        cube_moe_down_all(ws_moe_mid, ws_sh_mid,
+            (__gm__ bfloat16_t*)descs[layer].W_exp_down, (__gm__ bfloat16_t*)descs[layer].W_sh_down,
+            ws_moe_down, ws_sh_down,
+            ws_num_active, ws_active_eids, ws_exp_offsets, ws_exp_counts, B, bid);
+        handoff_c2v_aic();
+
+        if (layer + 1 < num_layers) {
+            handoff_v2c_aic();
+        }
+    }
+#endif
+}
+
+extern "C" int launch_omok_thinker_40l(
+    void* descs, void* final_norm_w, void* cos_table, void* sin_table,
+    void* conv_states, void* rec_states, void* K_cache, void* V_cache,
+    void* ws_hidden, void* ws_xnorm, void* ws_proj_in, void* ws_attn_out,
+    void* ws_delta, void* ws_router,
+    void* ws_num_active, void* ws_active_eids, void* ws_exp_offsets, void* ws_exp_counts,
+    void* ws_tok_slots, void* ws_tok_weights,
+    void* ws_moe_in, void* ws_moe_gu, void* ws_moe_mid, void* ws_moe_down,
+    void* ws_sh_gu, void* ws_sh_mid, void* ws_sh_down,
+    int32_t B, int32_t M_pad, int32_t B_max, int32_t max_seq,
+    int32_t cur_pos, int32_t num_layers, void* stream)
+{
+    omok_thinker_40l_kernel<<<28, nullptr, (aclrtStream)stream>>>(
+        (LayerDesc*)descs, (float*)final_norm_w, (float*)cos_table, (float*)sin_table,
+        (float*)conv_states, (float*)rec_states, (bfloat16_t*)K_cache, (bfloat16_t*)V_cache,
+        (bfloat16_t*)ws_hidden, (bfloat16_t*)ws_xnorm, (float*)ws_proj_in, (bfloat16_t*)ws_attn_out,
+        (float*)ws_delta, (float*)ws_router,
+        (int32_t*)ws_num_active, (int32_t*)ws_active_eids, (int32_t*)ws_exp_offsets, (int32_t*)ws_exp_counts,
+        (int32_t*)ws_tok_slots, (float*)ws_tok_weights,
+        (bfloat16_t*)ws_moe_in, (float*)ws_moe_gu, (bfloat16_t*)ws_moe_mid, (float*)ws_moe_down,
+        (float*)ws_sh_gu, (bfloat16_t*)ws_sh_mid, (float*)ws_sh_down,
+        B, M_pad, B_max, max_seq, cur_pos, num_layers);
+    return 0;
+}
